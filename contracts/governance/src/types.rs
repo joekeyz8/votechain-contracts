@@ -125,7 +125,27 @@ pub enum ContractError {
     InvalidTemplateId = 52,
     /// 53 – New quorum is below the configured minimum quorum floor (MIN_QUORUM_BPS)
     QuorumBelowFloor = 53,
+    /// 54 – IPFS CID reference exceeds the maximum allowed byte length
+    CidTooLong = 54,
 }
+
+/// Prefix used to mark a proposal description that holds an IPFS CID instead
+/// of the full text. The on-chain `description` field then stores
+/// `ipfs://<cid>` (or `CID_PREFIX` followed by the CID) which is far shorter
+/// than the full description and always fits within `MAX_DESCRIPTION_LEN`.
+pub const CID_PREFIX: &str = "ipfs://";
+
+/// Maximum byte length of a proposal description stored on-chain.
+///
+/// Descriptions longer than this are pinned to IPFS off-chain and replaced by
+/// a `CID_PREFIX`-prefixed CID reference. The limit is chosen so that a
+/// CIDv1 reference (prefix + base32 CID, ~70 bytes) comfortably fits.
+pub const MAX_DESCRIPTION_LEN: u32 = 256;
+
+/// Maximum byte length of the CID portion of an IPFS reference (excluding
+/// `CID_PREFIX`). A CIDv1 in base32 is at most 63 bytes; 128 leaves headroom
+/// for other multibase encodings.
+pub const MAX_CID_LEN: u32 = 128;
 
 /// Different types of proposals the governance contract supports.
 /// Standard proposals affect specific proposals; parameter change proposals update contract configuration.
@@ -196,6 +216,9 @@ pub struct Proposal {
     pub id: u64,
     pub proposer: Address,
     pub title: String,
+    /// Proposal description. For large descriptions this holds an IPFS
+    /// reference of the form `ipfs://<cid>` (see [`CID_PREFIX`]) rather than
+    /// the full text; the full text is resolved off-chain from IPFS.
     pub description: String,
     pub votes_yes: i128,
     pub votes_no: i128,
@@ -281,6 +304,8 @@ pub struct ProposalTemplate {
     /// Default proposal title (may contain placeholder markers).
     pub title: String,
     /// Default proposal description (may contain placeholder markers).
+    /// Subject to the same `MAX_DESCRIPTION_LEN` / IPFS CID rules as
+    /// [`Proposal::description`].
     pub description: String,
     /// Default quorum value; 0 means the caller must supply it.
     pub quorum: i128,
@@ -506,4 +531,36 @@ pub struct ContractConfig {
     pub version: (u32, u32, u32),
     /// Minimum quorum floor in basis points (e.g. 10 = 0.1 % of total supply).
     pub min_quorum_bps: u32,
+}
+
+/// Returns `true` if `description` is an IPFS CID reference (starts with
+/// [`CID_PREFIX`]). Callers should resolve such descriptions off-chain.
+pub fn is_ipfs_reference(description: &String) -> bool {
+    let prefix = soroban_sdk::String::from_str(description.env(), CID_PREFIX);
+    description.len() >= prefix.len() && description.slice(0..prefix.len()) == prefix
+}
+
+/// Validates a proposal description against the on-chain length limit.
+///
+/// A description is valid if it is non-empty and either:
+/// - is at most [`MAX_DESCRIPTION_LEN`] bytes (full text stored on-chain), or
+/// - is an IPFS reference (`CID_PREFIX` + CID) whose CID portion is at most
+///   [`MAX_CID_LEN`] bytes.
+///
+/// Returns `Ok(())` on success, or the appropriate [`ContractError`].
+pub fn validate_description(description: &String) -> Result<(), ContractError> {
+    if description.is_empty() {
+        return Err(ContractError::InvalidDescription);
+    }
+    if is_ipfs_reference(description) {
+        let cid_len = description.len() - (CID_PREFIX.len() as u32);
+        if cid_len == 0 || cid_len > MAX_CID_LEN {
+            return Err(ContractError::CidTooLong);
+        }
+        return Ok(());
+    }
+    if description.len() > MAX_DESCRIPTION_LEN {
+        return Err(ContractError::DescriptionTooLong);
+    }
+    Ok(())
 }

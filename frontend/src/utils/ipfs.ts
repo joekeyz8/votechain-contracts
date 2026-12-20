@@ -128,9 +128,43 @@ export async function fetchFromIpfs(
  */
 const FULL_DESCRIPTION_CID_MARKER = '\n\nipfs:';
 
-/** Appends an encoded full-description CID marker to an on-chain description. */
+/**
+ * Maximum length (in characters) of the on-chain proposal description
+ * enforced by the Soroban contract (#331/#680).
+ */
+export const MAX_ON_CHAIN_DESCRIPTION_LENGTH = 1024;
+
+/**
+ * Descriptions longer than this threshold are pinned to IPFS at creation
+ * time, and only an excerpt plus the CID marker is stored on-chain (#680).
+ */
+export const IPFS_DESCRIPTION_THRESHOLD = 512;
+
+/**
+ * Returns `true` when `description` exceeds {@link IPFS_DESCRIPTION_THRESHOLD}
+ * and therefore must be pinned to IPFS, with only an excerpt + CID stored
+ * on-chain.
+ */
+export function shouldPinDescriptionToIpfs(description: string): boolean {
+  return description.length > IPFS_DESCRIPTION_THRESHOLD;
+}
+
+/**
+ * Appends an encoded full-description CID marker to an on-chain description.
+ *
+ * The excerpt is truncated as needed so the returned string never exceeds
+ * {@link MAX_ON_CHAIN_DESCRIPTION_LENGTH} characters, while always preserving
+ * the trailing CID marker.
+ */
 export function encodeFullDescriptionCid(onChainDescription: string, cid: string): string {
-  return `${onChainDescription}${FULL_DESCRIPTION_CID_MARKER}${cid.trim()}`;
+  const trimmedCid = cid.trim();
+  const suffix = `${FULL_DESCRIPTION_CID_MARKER}${trimmedCid}`;
+  const maxExcerptLength = Math.max(0, MAX_ON_CHAIN_DESCRIPTION_LENGTH - suffix.length);
+  const excerpt =
+    onChainDescription.length > maxExcerptLength
+      ? onChainDescription.slice(0, maxExcerptLength)
+      : onChainDescription;
+  return `${excerpt}${suffix}`;
 }
 
 /**

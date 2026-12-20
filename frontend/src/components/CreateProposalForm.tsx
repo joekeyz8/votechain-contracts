@@ -30,6 +30,7 @@
 
 import React, { useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import { uploadToIpfs } from '../utils/ipfs';
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
@@ -53,6 +54,34 @@ const TITLE_MAX = 128;
 const DESCRIPTION_MAX = 1024;
 const DURATION_MIN = 60;
 const DURATION_MAX = 2_592_000; // 30 days in seconds
+
+// Descriptions longer than this are pinned to IPFS; the on-chain description
+// then carries a short excerpt plus a CID marker instead of the full text.
+const IPFS_THRESHOLD = 512;
+const IPFS_MARKER_PREFIX = 'ipfs://';
+const IPFS_EXCERPT_MAX = DESCRIPTION_MAX - IPFS_MARKER_PREFIX.length - 64; // room for CID + separator
+
+/**
+ * Build the on-chain description for a proposal.
+ *
+ * Short descriptions are stored verbatim.  Long descriptions are pinned to
+ * IPFS and replaced by an excerpt followed by an `ipfs://<cid>` marker, which
+ * always fits within DESCRIPTION_MAX.
+ */
+async function encodeDescriptionForChain(description: string): Promise<string> {
+  if (description.length <= IPFS_THRESHOLD) return description;
+
+  const cid = await uploadToIpfs(description);
+  const marker = `${IPFS_MARKER_PREFIX}${cid}`;
+  const excerpt = description.slice(0, Math.max(0, IPFS_EXCERPT_MAX)).trimEnd();
+  const encoded = `${excerpt}\n\n${marker}`;
+
+  // Defensive: never exceed the on-chain limit even if the CID is unusually long.
+  if (encoded.length > DESCRIPTION_MAX) {
+    return marker.slice(0, DESCRIPTION_MAX);
+  }
+  return encoded;
+}
 
 interface FormErrors {
   title?: string;
@@ -157,15 +186,26 @@ export function CreateProposalForm({ onSuccess, onCancel }: CreateProposalFormPr
   async function handleConfirm() {
     setSubmitError(null);
 
-    const payload: CreateProposalPayload = {
-      title: title.trim(),
-      description: description.trim(),
-      quorum: Number(quorum),
-      duration: Number(duration),
-    };
-
     setSubmitting(true);
     try {
+      const trimmedDescription = description.trim();
+      let onChainDescription: string;
+      try {
+        onChainDescription = await encodeDescriptionForChain(trimmedDescription);
+      } catch (ipfsErr: unknown) {
+        const ipfsMsg =
+          (ipfsErr as { message?: string })?.message ??
+          t('createProposal.ipfsUploadError');
+        throw new Error(ipfsMsg);
+      }
+
+      const payload: CreateProposalPayload = {
+        title: title.trim(),
+        description: onChainDescription,
+        quorum: Number(quorum),
+        duration: Number(duration),
+      };
+
       const res = await fetch('/api/proposals', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
@@ -224,6 +264,11 @@ export function CreateProposalForm({ onSuccess, onCancel }: CreateProposalFormPr
           <div style={styles.reviewRow}>
             <dt style={styles.reviewLabel}>{t('createProposal.descriptionLabel')}</dt>
             <dd style={styles.reviewValue}>{description.trim()}</dd>
+            {description.trim().length > IPFS_THRESHOLD && (
+              <dd style={styles.reviewNote}>
+                {t('createProposal.ipfsNote')}
+              </dd>
+            )}
           </div>
           <div style={styles.reviewRow}>
             <dt style={styles.reviewLabel}>{t('createProposal.quorumLabel')}</dt>
@@ -602,5 +647,10 @@ const styles: Record<string, React.CSSProperties> = {
     color: '#e0e0e0',
     whiteSpace: 'pre-wrap',
     overflowWrap: 'anywhere',
+  },
+  reviewNote: {
+    margin: '6px 0 0',
+    fontSize: 12,
+    color: '#888',
   },
 };

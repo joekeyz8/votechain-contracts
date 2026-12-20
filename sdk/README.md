@@ -51,3 +51,55 @@ fields are returned as `bigint`.
 
 See `docs/examples/javascript.md` for a full walkthrough, including how the
 raw XDR pattern this SDK wraps looks without it.
+
+## Versioning policy
+
+The SDK follows [Semantic Versioning](https://semver.org/) and is versioned
+independently of the contracts and the rest of the repository.
+
+- **MAJOR** — breaking changes to exported types, method signatures, or the
+  shape of returned objects (for example renaming a `Proposal` field or
+  changing a method's parameters).
+- **MINOR** — backwards-compatible additions, such as new client methods,
+  new optional parameters, or new exported helpers.
+- **PATCH** — backwards-compatible fixes, documentation updates, and
+  dependency bumps that do not change the public API.
+
+The version lives in `sdk/package.json`. Bump it in the same pull request
+that changes the SDK, and keep `CHANGELOG.md` (if present) in sync. The
+version in `package.json` must match the release tag used to publish.
+
+## Publishing to npm
+
+Publishing is automated from the release workflow and runs only when a
+release tag matching `sdk-v*` (for example `sdk-v0.3.0`) is pushed. The
+workflow:
+
+1. Checks out the tagged commit and installs dependencies with a locked
+   install (`npm ci`).
+2. Runs the SDK test suite and type check; a failure aborts the publish.
+3. Verifies that the tag version matches `sdk/package.json`.
+4. Publishes with `npm publish --provenance --access public` using the
+   `NPM_TOKEN` repository secret (a granular npm automation token scoped to
+   the `@votechain` package).
+
+`NPM_TOKEN` is stored as an encrypted GitHub Actions secret and is never
+committed. Rotate it in the npm account settings and update the secret if it
+is ever exposed.
+
+### Provenance
+
+Provenance is enabled on every published package. The workflow grants
+`id-token: write` so npm can attest, via OIDC, that the tarball was built by
+this repository's release workflow from the tagged commit.
+
+To verify a published version:
+
+```bash
+npm view @votechain/sdk@<version> dist.attestations
+```
+
+or inspect the "Provenance" badge on the package page at
+`https://www.npmjs.com/package/@votechain/sdk`. A package published without
+provenance indicates the release workflow was bypassed and should be
+investigated.
