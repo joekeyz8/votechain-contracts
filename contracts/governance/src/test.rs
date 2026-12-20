@@ -4552,3 +4552,153 @@ fn test_get_votes_proposal_not_found() {
 }
 
 // ── end Issue #61 ──────────────────────────────────────────────────────────────
+
+// ── Issue #698: parameter-change queue / scheduling tests ─────────────────────
+
+/// Queue two pending parameter changes to different keys and verify they apply
+/// in FIFO (queued) order when executed.
+#[test]
+fn test_parameter_change_queue_applies_in_order() {
+    let t = setup_env();
+    let proposer = Address::generate(&t.env);
+
+    // Enqueue a change to MinDuration first, then a change to MaxDuration.
+    let id1 = t.client.create_parameter_change_proposal(
+        &proposer,
+        &String::from_str(&t.env, "Queue MinDuration"),
+        &String::from_str(&t.env, "desc"),
+        &100,
+        &3600,
+        &ConfigKey::MinDuration,
+        &180_u64,
+    );
+    let id2 = t.client.create_parameter_change_proposal(
+        &proposer,
+        &String::from_str(&t.env, "Queue MaxDuration"),
+        &String::from_str(&t.env, "desc"),
+        &100,
+        &3600,
+        &ConfigKey::MaxDuration,
+        &3_000_000_u64,
+    );
+
+    // Both proposals must be queued in creation order.
+    let queue = t.client.get_parameter_change_queue();
+    assert_eq!(queue.len(), 2);
+    assert_eq!(queue.get(0).unwrap(), id1);
+    assert_eq!(queue.get(1).unwrap(), id2);
+
+    // Vote both through and finalise.
+    let voter = Address::generate(&t.env);
+    mint_and_vote(&t, &voter, id1, Vote::Yes, 100);
+    mint_and_vote(&t, &voter, id2, Vote::Yes, 100);
+    t.env.ledger().with_mut(|l| l.timestamp += 3601);
+    t.client.finalise(&id1);
+    t.client.finalise(&id2);
+
+    // Execute in queued order.
+    t.client.execute(&t.admin, &id1);
+    t.client.execute(&t.admin, &id2);
+
+    // Queue is drained after execution.
+    assert_eq!(t.client.get_parameter_change_queue().len(), 0);
+
+    // Both values were applied: MinDuration = 180, MaxDuration = 3_000_000.
+    let config = t.client.get_config().unwrap();
+    assert_eq!(config.min_duration, 180);
+    assert_eq!(config.max_duration, 3_000_000);
+}
+
+/// Two pending parameter changes targeting the same key conflict and the second
+/// must be rejected at enqueue time.
+#[test]
+#[should_panic(expected = "Error(Contract, #37)")]
+fn test_parameter_change_queue_conflict_rejected() {
+    let t = setup_env();
+    let proposer = Address::generate(&t.env);
+
+    // First change to MinDuration is accepted and queued.
+    t.client.create_parameter_change_proposal(
+        &proposer,
+        &String::from_str(&t.env, "First MinDuration"),
+        &String::from_str(&t.env, "desc"),
+        &100,
+        &3600,
+        &ConfigKey::MinDuration,
+        &180_u64,
+    );
+
+    // Second change to the same key must be rejected as a conflict.
+    t.client.create_parameter_change_proposal(
+        &proposer,
+        &String::from_str(&t.env, "Conflicting MinDuration"),
+        &String::from_str(&t.env, "desc"),
+        &100,
+        &3600,
+        &ConfigKey::MinDuration,
+        &240_u64,
+    );
+}
+
+/// A valid sequence of changes to distinct keys all apply in order, and the
+/// queue reflects each enqueue.
+#[test]
+fn test_parameter_change_queue_multiple_distinct_keys() {
+    let t = setup_env();
+    let proposer = Address::generate(&t.env);
+
+    let id1 = t.client.create_parameter_change_proposal(
+        &proposer,
+        &String::from_str(&t.env, "MinDuration"),
+        &String::from_str(&t.env, "desc"),
+        &100,
+        &3600,
+        &ConfigKey::MinDuration,
+        &120_u64,
+    );
+    let id2 = t.client.create_parameter_change_proposal(
+        &proposer,
+        &String::from_str(&t.env, "MaxDuration"),
+        &String::from_str(&t.env, "desc"),
+        &100,
+        &3600,
+        &ConfigKey::MaxDuration,
+        &3_600_000_u64,
+    );
+    let id3 = t.client.create_parameter_change_proposal(
+        &proposer,
+        &String::from_str(&t.env, "ProposalCooldown"),
+        &String::from_str(&t.env, "desc"),
+        &100,
+        &3600,
+        &ConfigKey::ProposalCooldown,
+        &7200_u64,
+    );
+
+    let queue = t.client.get_parameter_change_queue();
+    assert_eq!(queue.len(), 3);
+    assert_eq!(queue.get(0).unwrap(), id1);
+    assert_eq!(queue.get(1).unwrap(), id2);
+    assert_eq!(queue.get(2).unwrap(), id3);
+
+    let voter = Address::generate(&t.env);
+    mint_and_vote(&t, &voter, id1, Vote::Yes, 100);
+    mint_and_vote(&t, &voter, id2, Vote::Yes, 100);
+    mint_and_vote(&t, &voter, id3, Vote::Yes, 100);
+    t.env.ledger().with_mut(|l| l.timestamp += 3601);
+    t.client.finalise(&id1);
+    t.client.finalise(&id2);
+    t.client.finalise(&id3);
+
+    t.client.execute(&t.admin, &id1);
+    t.client.execute(&t.admin, &id2);
+    t.client.execute(&t.admin, &id3);
+
+    let config = t.client.get_config().unwrap();
+    assert_eq!(config.min_duration, 120);
+    assert_eq!(config.max_duration, 3_600_000);
+    assert_eq!(config.proposal_cooldown, 7200);
+    assert_eq!(t.client.get_parameter_change_queue().len(), 0);
+}
+
+// ── end Issue #698 ─────────────────────────────────────────────────────────────

@@ -360,6 +360,67 @@ export class ContractService {
     if (native == null) return null;
     return decodeVoteRecord(native as Record<string, unknown>);
   }
+
+  /**
+   * Fetch all vote records for a proposal, including each voter's weight and
+   * attached comment hash (rationale). Used by the voter's guide aggregation.
+   *
+   * Prefers the contract's `list_votes` entry point when available; otherwise
+   * falls back to reading the proposal's voter list and fetching each vote via
+   * `getVote`.
+   */
+  async getProposalVotes(
+    readAs: string,
+    proposalId: bigint
+  ): Promise<Array<{ voter: string; record: VoteRecord }>> {
+    // Preferred path: contract exposes a paginated list_votes(proposal_id, offset, limit).
+    try {
+      const pageSize = 100n;
+      const results: Array<{ voter: string; record: VoteRecord }> = [];
+      let offset = 0n;
+      // Bounded loop to avoid unbounded RPC calls if the contract misbehaves.
+      for (let page = 0; page < 1000; page += 1) {
+        const op = this.contract.call(
+          "list_votes",
+          nativeToScVal(proposalId, { type: "u64" }),
+          nativeToScVal(offset, { type: "u64" }),
+          nativeToScVal(pageSize, { type: "u64" })
+        );
+        const native = await this.simulateRead(readAs, op, (n) => n as unknown[]);
+        if (!Array.isArray(native) || native.length === 0) break;
+        for (const entry of native) {
+          const e = entry as Record<string, unknown>;
+          const voter = (e.voter ?? e.address ?? "") as string;
+          const record = decodeVoteRecord(
+            (e.record ?? e.vote ?? e) as Record<string, unknown>
+          );
+          results.push({ voter, record });
+        }
+        if (BigInt(native.length) < pageSize) break;
+        offset += pageSize;
+      }
+      return results;
+    } catch {
+      // Fall through to the voter-list fallback below.
+    }
+
+    // Fallback: read the proposal's voter list, then fetch each vote record.
+    const votersOp = this.contract.call(
+      "get_proposal_voters",
+      nativeToScVal(proposalId, { type: "u64" })
+    );
+    const votersNative = await this.simulateRead(readAs, votersOp, (n) => n as unknown[]);
+    const voters = Array.isArray(votersNative) ? (votersNative as string[]) : [];
+
+    const records: Array<{ voter: string; record: VoteRecord }> = [];
+    for (const voter of voters) {
+      const record = await this.getVote(readAs, proposalId, voter);
+      if (record) {
+        records.push({ voter, record });
+      }
+    }
+    return records;
+  }
 }
 
 // Factory function to create ContractService from environment variables

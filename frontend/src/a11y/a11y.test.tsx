@@ -124,6 +124,30 @@ describe('accessibility (WCAG 2.1 AA)', () => {
     await expectNoA11yViolations(container);
   });
 
+  it('Delegation graph and concentration warning have no violations and are keyboard navigable', async () => {
+    const { container } = renderPage(<GovernanceDashboard />);
+    await waitFor(() => expect(screen.getByText(/proposals by state/i)).toBeInTheDocument());
+
+    const graph = await screen.findByRole('group', { name: /delegation graph/i });
+    expect(graph).toBeInTheDocument();
+
+    // Every graph node must be reachable via keyboard (focusable and exposed as a button).
+    const nodes = screen.getAllByRole('button', { name: /delegat/i });
+    expect(nodes.length).toBeGreaterThan(0);
+    nodes.forEach((node) => {
+      node.focus();
+      expect(node).toHaveFocus();
+    });
+
+    // The concentration warning (when present) must be announced as an alert/status.
+    const warning = screen.queryByRole('alert');
+    if (warning) {
+      expect(warning).toHaveTextContent(/concentration|delegated power/i);
+    }
+
+    await expectNoA11yViolations(container);
+  });
+
   it('Simulate page has no violations', async () => {
     await check(<Simulate />);
   });

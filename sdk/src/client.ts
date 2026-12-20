@@ -14,8 +14,10 @@
 
 import {
   Contract,
+  FeeBumpTransaction,
   Networks,
   SorobanRpc,
+  Transaction,
   TransactionBuilder,
   nativeToScVal,
   scValToNative,
@@ -25,6 +27,7 @@ import type { Signer } from "./signer.js";
 import type {
   CastVoteParams,
   CreateProposalParams,
+  GaslessVotePayload,
   InitializeParams,
   Proposal,
   ProposalState,
@@ -238,17 +241,133 @@ export class VoteChainClient {
 
   /** Casts a vote on an active proposal, optionally attaching an IPFS comment CID (issue #103). */
   async castVote(signer: Signer, params: CastVoteParams): Promise<TxResult<void>> {
+    const op = this.buildCastVoteOperation(params);
+    return this.invoke(signer, op, () => undefined);
+  }
+
+  // ── gasless voting (fee-bump / meta-transaction) path (#697) ─────────────
+
+  private buildCastVoteOperation(params: CastVoteParams): xdr.Operation {
     const commentVal = params.commentHash
       ? nativeToScVal(params.commentHash, { type: "string" })
       : xdr.ScVal.scvVoid();
-    const op = this.contract.call(
+    return this.contract.call(
       "cast_vote",
       nativeToScVal(params.voter, { type: "address" }),
       nativeToScVal(params.proposalId, { type: "u64" }),
       voteToScVal(params.vote),
       commentVal
     );
-    return this.invoke(signer, op, () => undefined);
+  }
+
+  /**
+   * Builds the canonical, voter-signed inner `cast_vote` transaction for the
+   * gasless voting path (#697).
+   *
+   * The returned `innerTxXdr` is a fully assembled (simulated) Soroban
+   * transaction whose source account is the voter, signed by `voterSigner`.
+   * It is not submitted directly: hand it to a relayer/sponsor, who wraps it
+   * in a fee-bump transaction via {@link submitGaslessVote} and pays the fee.
+   *
+   * The voter's signature covers the inner transaction's network passphrase,
+   * sequence number, fee, and operation — so the relayer cannot alter the
+   * vote, the proposal, or the comment. The relayer only controls the outer
+   * fee-bump envelope (source account and max fee).
+   */
+  async buildGaslessVotePayload(
+    voterSigner: Signer,
+    params: CastVoteParams
+  ): Promise<GaslessVotePayload> {
+    const voterPublicKey = await voterSigner.publicKey();
+    if (params.voter !== voterPublicKey) {
+      throw new Error(
+        "VoteChain SDK: gasless vote payload must be signed by the voter it votes for " +
+          `(params.voter=${params.voter}, signer=${voterPublicKey})`
+      );
+    }
+
+    const op = this.buildCastVoteOperation(params);
+    const { tx, simulated } = await this.buildAndSimulate(voterPublicKey, op);
+    if (!SorobanRpc.Api.isSimulationSuccess(simulated)) {
+      throw new Error("VoteChain SDK: simulation did not succeed");
+    }
+
+    const prepared = SorobanRpc.assembleTransaction(tx, simulated).build();
+    const innerTxXdr = await voterSigner.signTransaction(
+      prepared.toXDR(),
+      this.networkPassphrase
+    );
+
+    return {
+      innerTxXdr,
+      voter: voterPublicKey,
+      proposalId: params.proposalId,
+      vote: params.vote,
+      commentHash: params.commentHash ?? null,
+    };
+  }
+
+  /**
+   * Wraps a voter-signed inner vote transaction in a Stellar fee-bump
+   * transaction signed by `relayerSigner` and submits it to Soroban RPC.
+   *
+   * The relayer pays the fee (up to `maxFee` stroops) but cannot modify the
+   * inner transaction: any change invalidates the voter's signature. The
+   * relayer's own account must be funded and its sequence number is consumed
+   * by the outer fee-bump envelope only.
+   */
+  async submitGaslessVote(
+    relayerSigner: Signer,
+    payload: GaslessVotePayload,
+    maxFee?: string
+  ): Promise<TxResult<void>> {
+    const innerTx = TransactionBuilder.fromXDR(payload.innerTxXdr, this.networkPassphrase);
+    if (innerTx instanceof FeeBumpTransaction) {
+      throw new Error(
+        "VoteChain SDK: gasless vote payload must contain an inner transaction, not a fee-bump"
+      );
+    }
+    if (innerTx.source !== payload.voter) {
+      throw new Error(
+        "VoteChain SDK: gasless vote payload source does not match the declared voter"
+      );
+    }
+
+    const relayerPublicKey = await relayerSigner.publicKey();
+    const feeBump = TransactionBuilder.buildFeeBumpTransaction(
+      relayerPublicKey,
+      maxFee ?? this.baseFee,
+      innerTx as Transaction,
+      this.networkPassphrase
+    );
+    const signedXdr = await relayerSigner.signTransaction(
+      feeBump.toXDR(),
+      this.networkPassphrase
+    );
+    const signedTx = TransactionBuilder.fromXDR(signedXdr, this.networkPassphrase);
+
+    const sendResult = await this.server.sendTransaction(signedTx as never);
+    if (sendResult.status === "ERROR") {
+      throw new Error(
+        `VoteChain SDK: gasless submission failed: ${JSON.stringify(sendResult.errorResult)}`
+      );
+    }
+
+    let response = await this.server.getTransaction(sendResult.hash);
+    let attempts = 0;
+    while (response.status === "NOT_FOUND" && attempts < MAX_POLL_ATTEMPTS) {
+      await new Promise((resolve) => setTimeout(resolve, POLL_INTERVAL_MS));
+      response = await this.server.getTransaction(sendResult.hash);
+      attempts += 1;
+    }
+
+    if (response.status !== "SUCCESS") {
+      throw new Error(
+        `VoteChain SDK: gasless transaction did not succeed (status=${response.status})`
+      );
+    }
+
+    return { hash: sendResult.hash, value: undefined };
   }
 
   /** Finalises a proposal after its voting period has ended. Callable by anyone. */
@@ -331,5 +450,7 @@ export class VoteChainClient {
     );
   }
 }
+
+export type { GaslessVotePayload };
 
 export { Networks };

@@ -1,4 +1,4 @@
-use soroban_sdk::{contracterror, contracttype, Address, Env};
+use soroban_sdk::{contracterror, contracttype, Address, Env, Vec};
 
 /// Errors returned by parameter-change validation.
 #[contracterror]
@@ -9,6 +9,23 @@ pub enum ParamError {
     MinDurationZero = 1,
     MaxDurationZero = 2,
     MinDurationExceedsMax = 3,
+    ConflictingParameterChange = 4,
+}
+
+/// Identifies a single governance parameter that a queued change targets.
+#[contracttype]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum ParamKey {
+    MinDuration,
+    MaxDuration,
+}
+
+/// A queued parameter change targeting a single key.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct QueuedParamChange {
+    pub key: ParamKey,
+    pub value: u64,
 }
 
 /// Governance parameters that can be changed via a proposal.
@@ -46,6 +63,47 @@ pub fn validate_parameter_change(
     let _ = current;
 
     Ok(())
+}
+
+/// Returns true when `pending` already contains a change targeting `key`.
+pub fn has_conflict(pending: &Vec<QueuedParamChange>, key: ParamKey) -> bool {
+    pending.iter().any(|change| change.key == key)
+}
+
+/// Apply a single queued change to `state`, returning the resulting params.
+fn apply_change(state: &GovernanceParams, change: &QueuedParamChange) -> GovernanceParams {
+    let mut next = state.clone();
+    match change.key {
+        ParamKey::MinDuration => next.min_duration = change.value,
+        ParamKey::MaxDuration => next.max_duration = change.value,
+    }
+    next
+}
+
+/// Validate a batch of queued parameter changes in queue order.
+///
+/// Each change is applied to the state produced by all previously queued
+/// changes, so ordering is respected. A change that targets a key already
+/// targeted by an earlier pending change is rejected as a conflict.
+pub fn validate_queued_changes(
+    env: &Env,
+    current: &GovernanceParams,
+    queue: &Vec<QueuedParamChange>,
+) -> Result<GovernanceParams, ParamError> {
+    let mut state = current.clone();
+    let mut seen: Vec<QueuedParamChange> = Vec::new(env);
+
+    for change in queue.iter() {
+        if has_conflict(&seen, change.key) {
+            return Err(ParamError::ConflictingParameterChange);
+        }
+        let next = apply_change(&state, &change);
+        validate_parameter_change(env, &state, &next)?;
+        state = next;
+        seen.push_back(change);
+    }
+
+    Ok(state)
 }
 
 #[cfg(test)]
@@ -92,5 +150,57 @@ mod tests {
             validate_parameter_change(&env, &current, &params(100, 0)),
             Err(ParamError::MaxDurationZero)
         );
+    }
+
+    fn change(key: ParamKey, value: u64) -> QueuedParamChange {
+        QueuedParamChange { key, value }
+    }
+
+    #[test]
+    fn queued_changes_apply_in_order() {
+        let env = Env::default();
+        let current = params(100, 1_000);
+        let mut queue = Vec::new(&env);
+        // Raise max first, then min: valid only when applied in this order.
+        queue.push_back(change(ParamKey::MaxDuration, 2_000));
+        queue.push_back(change(ParamKey::MinDuration, 1_500));
+
+        let result = validate_queued_changes(&env, &current, &queue);
+        assert_eq!(result, Ok(params(1_500, 2_000)));
+    }
+
+    #[test]
+    fn queued_changes_respect_ordering_for_validation() {
+        let env = Env::default();
+        let current = params(100, 1_000);
+        let mut queue = Vec::new(&env);
+        // Raise min above the current max before max is raised: rejected.
+        queue.push_back(change(ParamKey::MinDuration, 1_500));
+        queue.push_back(change(ParamKey::MaxDuration, 2_000));
+
+        let result = validate_queued_changes(&env, &current, &queue);
+        assert_eq!(result, Err(ParamError::MinDurationExceedsMax));
+    }
+
+    #[test]
+    fn queued_changes_detect_conflicts() {
+        let env = Env::default();
+        let current = params(100, 1_000);
+        let mut queue = Vec::new(&env);
+        queue.push_back(change(ParamKey::MinDuration, 200));
+        queue.push_back(change(ParamKey::MinDuration, 300));
+
+        let result = validate_queued_changes(&env, &current, &queue);
+        assert_eq!(result, Err(ParamError::ConflictingParameterChange));
+    }
+
+    #[test]
+    fn has_conflict_detects_same_key() {
+        let env = Env::default();
+        let mut pending = Vec::new(&env);
+        pending.push_back(change(ParamKey::MaxDuration, 2_000));
+
+        assert!(has_conflict(&pending, ParamKey::MaxDuration));
+        assert!(!has_conflict(&pending, ParamKey::MinDuration));
     }
 }

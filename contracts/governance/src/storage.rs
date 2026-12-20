@@ -37,7 +37,10 @@
 //! Because the discriminant is part of the serialised key, these can never
 //! collide even when called with identical arguments.
 
-use crate::types::{ContractError, ContractState, DataKey, PendingMultisigAction, Proposal, ProposalTemplate, VoteRecord};
+use crate::types::{
+    ContractError, ContractState, DataKey, ParameterChange, PendingMultisigAction, Proposal,
+    ProposalTemplate, VoteRecord,
+};
 use soroban_sdk::{Address, Env, Vec};
 
 // =============================================================================
@@ -576,4 +579,164 @@ pub fn get_min_quorum_bps(env: &Env) -> u32 {
         .instance()
         .get(&DataKey::MinQuorumBps)
         .unwrap_or(10)
+}
+
+// ---------------------------------------------------------------------------
+// Parameter-change queue storage (issue #698)
+// ---------------------------------------------------------------------------
+
+/// Returns the next sequence number to assign to a queued parameter change.
+///
+/// The counter is monotonic and never reused, so queue ordering is stable even
+/// after entries are popped.
+pub fn next_parameter_change_seq(env: &Env) -> u64 {
+    let current: u64 = env
+        .storage()
+        .instance()
+        .get(&DataKey::ParameterChangeSeq)
+        .unwrap_or(0);
+    let next = current.saturating_add(1);
+    env.storage()
+        .instance()
+        .set(&DataKey::ParameterChangeSeq, &next);
+    next
+}
+
+/// Appends a parameter change to the pending queue, assigning it the next
+/// sequence number and returning that sequence.
+pub fn enqueue_parameter_change(env: &Env, change: &ParameterChange) -> u64 {
+    let seq = next_parameter_change_seq(env);
+    let key = DataKey::ParameterChange(seq);
+    env.storage().persistent().set(&key, change);
+    env.storage()
+        .persistent()
+        .extend_ttl(&key, TTL_MIN_LEDGERS, TTL_MAX_LEDGERS);
+
+    let mut queue = get_parameter_change_queue(env);
+    queue.push_back(seq);
+    env.storage()
+        .instance()
+        .set(&DataKey::ParameterChangeQueue, &queue);
+    seq
+}
+
+/// Returns the ordered list of pending parameter-change sequence numbers.
+pub fn get_parameter_change_queue(env: &Env) -> Vec<u64> {
+    env.storage()
+        .instance()
+        .get(&DataKey::ParameterChangeQueue)
+        .unwrap_or_else(|| Vec::new(env))
+}
+
+/// Returns the sequence number of the next pending parameter change, if any.
+pub fn peek_parameter_change_seq(env: &Env) -> Option<u64> {
+    get_parameter_change_queue(env).get(0)
+}
+
+/// Loads the pending parameter change at the head of the queue, if any.
+pub fn peek_parameter_change(env: &Env) -> Option<ParameterChange> {
+    let seq = peek_parameter_change_seq(env)?;
+    env.storage()
+        .persistent()
+        .get(&DataKey::ParameterChange(seq))
+}
+
+/// Loads a queued parameter change by its sequence number.
+pub fn get_parameter_change(env: &Env, seq: u64) -> Option<ParameterChange> {
+    env.storage()
+        .persistent()
+        .get(&DataKey::ParameterChange(seq))
+}
+
+/// Returns all pending parameter changes in queued order.
+pub fn list_parameter_changes(env: &Env) -> Vec<ParameterChange> {
+    let queue = get_parameter_change_queue(env);
+    let mut out = Vec::new(env);
+    for seq in queue.iter() {
+        if let Some(change) = get_parameter_change(env, seq) {
+            out.push_back(change);
+        }
+    }
+    out
+}
+
+/// Returns `true` if a pending parameter change already targets `key`.
+///
+/// Used for conflict detection: two queued changes to the same parameter key
+/// are rejected before they can be enqueued.
+pub fn has_pending_parameter_change(env: &Env, key: &String) -> bool {
+    let queue = get_parameter_change_queue(env);
+    for seq in queue.iter() {
+        if let Some(change) = get_parameter_change(env, seq) {
+            if &change.key == key {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Removes the parameter change at the head of the queue and returns it.
+///
+/// Returns `None` if the queue is empty.
+pub fn pop_parameter_change(env: &Env) -> Option<ParameterChange> {
+    let mut queue = get_parameter_change_queue(env);
+    let seq = queue.get(0)?;
+    queue.pop_front();
+    env.storage()
+        .instance()
+        .set(&DataKey::ParameterChangeQueue, &queue);
+
+    let key = DataKey::ParameterChange(seq);
+    let change = env.storage().persistent().get(&key);
+    env.storage().persistent().remove(&key);
+    change
+}
+
+/// Removes a specific queued parameter change by sequence number.
+///
+/// Returns `true` if the entry existed and was removed.
+pub fn remove_parameter_change(env: &Env, seq: u64) -> bool {
+    let mut queue = get_parameter_change_queue(env);
+    let mut found = false;
+    let mut remaining = Vec::new(env);
+    for s in queue.iter() {
+        if s == seq {
+            found = true;
+        } else {
+            remaining.push_back(s);
+        }
+    }
+    if found {
+        queue = remaining;
+        env.storage()
+            .instance()
+            .set(&DataKey::ParameterChangeQueue, &queue);
+        env.storage()
+            .persistent()
+            .remove(&DataKey::ParameterChange(seq));
+    }
+    found
+}
+
+// ---------------------------------------------------------------------------
+// Relayed-vote nonce storage (issue #697)
+// ---------------------------------------------------------------------------
+
+/// Marks `nonce` as used for `voter` so a relayed vote payload cannot be
+/// replayed.
+pub fn mark_relay_nonce_used(env: &Env, voter: &Address, nonce: u64) {
+    let key = DataKey::RelayNonce(voter.clone(), nonce);
+    env.storage().persistent().set(&key, &true);
+    env.storage()
+        .persistent()
+        .extend_ttl(&key, TTL_MIN_LEDGERS, TTL_MAX_LEDGERS);
+}
+
+/// Returns `true` if `nonce` has already been consumed for `voter`.
+pub fn is_relay_nonce_used(env: &Env, voter: &Address, nonce: u64) -> bool {
+    env.storage()
+        .persistent()
+        .get(&DataKey::RelayNonce(voter.clone(), nonce))
+        .unwrap_or(false)
 }

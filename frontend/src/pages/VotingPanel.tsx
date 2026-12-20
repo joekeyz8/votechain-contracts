@@ -30,6 +30,66 @@ interface VotedSet {
   [proposalId: number]: VoteChoice;
 }
 
+/** A single rationale entry attached to a vote (comment_hash + voting power). */
+interface VoterGuideEntry {
+  comment_hash: string;
+  choice?: VoteChoice | string;
+  voting_power?: number;
+  rationale?: string;
+}
+
+/** Aggregated rationale summary for a proposal, weighted by voting power. */
+interface VoterGuideSummary {
+  proposal_id: number;
+  entries: VoterGuideEntry[];
+  total_voting_power?: number;
+  summary?: string;
+}
+
+/** Normalise a /api/proposals/:id/voter-guide response into a summary object. */
+function normaliseVoterGuide(
+  proposalId: number,
+  data: unknown
+): VoterGuideSummary {
+  const raw = (data ?? {}) as Record<string, unknown>;
+  const entriesRaw = Array.isArray(raw.entries)
+    ? raw.entries
+    : Array.isArray(raw.rationales)
+      ? raw.rationales
+      : Array.isArray(data)
+        ? data
+        : [];
+  const entries: VoterGuideEntry[] = entriesRaw
+    .filter((e): e is Record<string, unknown> => !!e && typeof e === "object")
+    .map((e) => ({
+      comment_hash: String(e.comment_hash ?? e.hash ?? ""),
+      choice: (e.choice ?? e.vote) as VoteChoice | string | undefined,
+      voting_power:
+        typeof e.voting_power === "number"
+          ? e.voting_power
+          : typeof e.weight === "number"
+            ? e.weight
+            : undefined,
+      rationale:
+        typeof e.rationale === "string"
+          ? e.rationale
+          : typeof e.text === "string"
+            ? e.text
+            : undefined,
+    }))
+    .filter((e) => e.comment_hash.length > 0 || (e.rationale ?? "").length > 0);
+
+  return {
+    proposal_id: proposalId,
+    entries,
+    total_voting_power:
+      typeof raw.total_voting_power === "number"
+        ? raw.total_voting_power
+        : entries.reduce((sum, e) => sum + (e.voting_power ?? 0), 0),
+    summary: typeof raw.summary === "string" ? raw.summary : undefined,
+  };
+}
+
 // ---------------------------------------------------------------------------
 // Freighter signing helper using SDK
 // ---------------------------------------------------------------------------
@@ -181,15 +241,90 @@ function VoteTallies({ yes, no, abstain }: VoteTalliesProps) {
   );
 }
 
+interface VoterGuideProps {
+  guide: VoterGuideSummary | undefined;
+  loading: boolean;
+}
+
+function VoterGuide({ guide, loading }: VoterGuideProps) {
+  if (loading && !guide) {
+    return (
+      <p className="voter-guide-loading" aria-busy="true" aria-live="polite">
+        Loading voter&apos;s guide…
+      </p>
+    );
+  }
+  if (!guide || guide.entries.length === 0) {
+    return (
+      <p className="voter-guide-empty" role="status">
+        No rationale submitted yet.
+      </p>
+    );
+  }
+
+  const totalPower =
+    guide.total_voting_power ??
+    guide.entries.reduce((sum, e) => sum + (e.voting_power ?? 0), 0);
+
+  return (
+    <section
+      className="voter-guide"
+      aria-label="Voter's guide: aggregated vote rationale"
+    >
+      <h4 className="voter-guide-title">Voter&apos;s Guide</h4>
+      {guide.summary && (
+        <p className="voter-guide-summary">{sanitizeText(guide.summary)}</p>
+      )}
+      <ul className="voter-guide-list" role="list">
+        {guide.entries.map((entry, idx) => {
+          const power = entry.voting_power ?? 0;
+          const share = totalPower > 0 ? (power / totalPower) * 100 : 0;
+          return (
+            <li
+              key={`${entry.comment_hash}-${idx}`}
+              className="voter-guide-entry"
+            >
+              <span className="voter-guide-weight">
+                {entry.choice ? `${sanitizeText(String(entry.choice))} · ` : ""}
+                {fmt(power)} voting power ({share.toFixed(1)}%)
+              </span>
+              {entry.rationale && (
+                <span className="voter-guide-rationale">
+                  {sanitizeText(entry.rationale)}
+                </span>
+              )}
+              {entry.comment_hash && (
+                <span className="voter-guide-hash">
+                  #{sanitizeText(entry.comment_hash)}
+                </span>
+              )}
+            </li>
+          );
+        })}
+      </ul>
+    </section>
+  );
+}
+
 interface ProposalCardProps {
   proposal: RawProposal;
   voted: VoteChoice | undefined;
   selectedChoice: VoteChoice | undefined;
   onVote: (choice: VoteChoice) => void;
   submitting: boolean;
+  guide: VoterGuideSummary | undefined;
+  guideLoading: boolean;
 }
 
-function ProposalCard({ proposal, voted, selectedChoice, onVote, submitting }: ProposalCardProps) {
+function ProposalCard({
+  proposal,
+  voted,
+  selectedChoice,
+  onVote,
+  submitting,
+  guide,
+  guideLoading,
+}: ProposalCardProps) {
   const secs = secondsUntil(proposal.end_time);
   const endingSoon = secs > 0 && secs < 3600;
 
@@ -224,6 +359,8 @@ function ProposalCard({ proposal, voted, selectedChoice, onVote, submitting }: P
         total={proposal.votes_yes + proposal.votes_no + proposal.votes_abstain}
         quorum={proposal.quorum}
       />
+
+      <VoterGuide guide={guide} loading={guideLoading} />
 
       <div className="card-footer">
         <span
@@ -295,6 +432,10 @@ export default function VotingPanel() {
   // Track which proposals the user has already voted on this session.
   const [voted, setVoted] = useState<VotedSet>({});
 
+  // Voter's guide (aggregated rationale) per proposal, keyed by proposal id.
+  const [guides, setGuides] = useState<Record<number, VoterGuideSummary>>({});
+  const [guidesLoading, setGuidesLoading] = useState<Record<number, boolean>>({});
+
   // Confirmation dialog state
   const [pendingProposal, setPendingProposal] = useState<RawProposal | null>(null);
   const [pendingChoice, setPendingChoice] = useState<VoteChoice | null>(null);
@@ -331,6 +472,46 @@ export default function VotingPanel() {
   useEffect(() => {
     if (connected) fetchProposals();
   }, [connected, fetchProposals]);
+
+  // ── Fetch voter's guide for a proposal ────────────────────────────────────
+
+  const fetchVoterGuide = useCallback(async (proposalId: number) => {
+    setGuidesLoading((prev) => ({ ...prev, [proposalId]: true }));
+    try {
+      const res = await fetch(`/api/proposals/${proposalId}/voter-guide`, {
+        headers: { Accept: "application/json" },
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}: ${res.statusText}`);
+      const data = await res.json();
+      setGuides((prev) => ({
+        ...prev,
+        [proposalId]: normaliseVoterGuide(proposalId, data),
+      }));
+    } catch (err: unknown) {
+      // Guide is supplementary; keep any previously loaded summary on failure.
+      console.error("[VotingPanel] voter guide fetch error:", err);
+    } finally {
+      setGuidesLoading((prev) => ({ ...prev, [proposalId]: false }));
+    }
+  }, []);
+
+  // Load guides whenever the active proposal list changes.
+  useEffect(() => {
+    if (!connected) return;
+    proposals.forEach((p) => {
+      void fetchVoterGuide(p.id);
+    });
+  }, [connected, proposals, fetchVoterGuide]);
+>>>>>> REPLACE
+
+<<<<<<< SEARCH
+      setVoted((prev) => ({ ...prev, [pendingProposal.id]: pendingChoice }));
+      submit(hash);
+=======
+      setVoted((prev) => ({ ...prev, [pendingProposal.id]: pendingChoice }));
+      submit(hash);
+      // Refresh the voter's guide so newly cast rationale is reflected.
+      void fetchVoterGuide(pendingProposal.id);
 
   // ── Countdown ticks ───────────────────────────────────────────────────────
 
@@ -432,6 +613,8 @@ export default function VotingPanel() {
                 selectedChoice={pendingProposal?.id === p.id ? pendingChoice : undefined}
                 onVote={(choice) => openConfirmation(p, choice)}
                 submitting={submitting}
+                guide={guides[p.id]}
+                guideLoading={guidesLoading[p.id] ?? false}
               />
             </li>
           ))}

@@ -29,6 +29,8 @@ import { proposalEtag } from "../middleware/proposalEtag";
 import { adminAuth } from "../middleware/adminAuth";
 import { validateAddressParam } from "../middleware/validation";
 import { ContractService, createContractServiceFromEnv, type Proposal, type ProposalState } from "../services/contractService";
+import { getVotersGuide } from "../services/votersGuideService";
+import { submitGaslessVote, type SignedVotePayload } from "../services/relayerService";
 
 const router = Router();
 
@@ -337,6 +339,90 @@ router.post("/proposals/invalidate", adminAuth, async (req: Request, res: Respon
   const { id } = req.body as { id?: string };
   await invalidateProposalCache(id);
   res.json({ ok: true, invalidated: id ?? "list" });
+});
+
+// GET /proposals/:id/voters-guide — aggregated rationale weighted by voting power (issue #702)
+router.get("/proposals/:id/voters-guide", async (req: Request, res: Response) => {
+  try {
+    const { id } = req.params;
+    if (!/^\d+$/.test(id)) {
+      return res.status(400).json({ error: "Proposal id must be a non-negative integer" });
+    }
+    const proposalId = BigInt(id);
+
+    const guide = await getVotersGuide(proposalId);
+    res.json(guide);
+  } catch (err: unknown) {
+    console.error("[GET /proposals/:id/voters-guide] Error:", err);
+    const message = (err as Error).message ?? "Failed to build voter's guide";
+    if (message.includes("not found") || message.includes("ProposalNotFound")) {
+      res.status(404).json({ error: "Proposal not found" });
+    } else {
+      res.status(500).json({ error: message });
+    }
+  }
+});
+
+// POST /proposals/:id/votes/gasless — submit a voter-signed vote via the relayer (issue #697)
+router.post("/proposals/:id/votes/gasless", async (req: Request, res: Response) => {
+  try {
+    const { id } = req.params;
+    if (!/^\d+$/.test(id)) {
+      return res.status(400).json({ error: "Proposal id must be a non-negative integer" });
+    }
+    const proposalId = BigInt(id);
+
+    const body = req.body as Partial<SignedVotePayload> | undefined;
+    if (!body || typeof body !== "object") {
+      return res.status(400).json({ error: "Request body must be a JSON object" });
+    }
+
+    const { voter, support, signedXdr, signature, nonce, deadline } = body;
+
+    if (typeof voter !== "string" || voter.length === 0) {
+      return res.status(400).json({ error: "voter is required" });
+    }
+    if (typeof support !== "string" || !["yes", "no", "abstain"].includes(support)) {
+      return res.status(400).json({ error: "support must be one of: yes, no, abstain" });
+    }
+    if (typeof signedXdr !== "string" || signedXdr.length === 0) {
+      return res.status(400).json({ error: "signedXdr is required" });
+    }
+    if (typeof signature !== "string" || signature.length === 0) {
+      return res.status(400).json({ error: "signature is required" });
+    }
+    if (nonce !== undefined && (typeof nonce !== "string" || nonce.length === 0)) {
+      return res.status(400).json({ error: "nonce must be a non-empty string when provided" });
+    }
+    if (deadline !== undefined && (!Number.isInteger(deadline) || deadline <= 0)) {
+      return res.status(400).json({ error: "deadline must be a positive integer unix timestamp" });
+    }
+
+    const payload: SignedVotePayload = {
+      proposalId: proposalId.toString(),
+      voter,
+      support: support as SignedVotePayload["support"],
+      signedXdr,
+      signature,
+      ...(nonce !== undefined ? { nonce } : {}),
+      ...(deadline !== undefined ? { deadline } : {}),
+    };
+
+    const result = await submitGaslessVote(payload);
+    res.status(202).json({ ok: true, hash: result.hash, status: result.status });
+  } catch (err: unknown) {
+    console.error("[POST /proposals/:id/votes/gasless] Error:", err);
+    const message = (err as Error).message ?? "Failed to submit gasless vote";
+    if (message.includes("InvalidSignature") || message.includes("signature")) {
+      res.status(400).json({ error: "Invalid voter signature" });
+    } else if (message.includes("Expired") || message.includes("deadline")) {
+      res.status(400).json({ error: "Signed vote payload has expired" });
+    } else if (message.includes("VotingClosed") || message.includes("ProposalNotActive")) {
+      res.status(400).json({ error: "Voting is not open for this proposal" });
+    } else {
+      res.status(500).json({ error: message });
+    }
+  }
 });
 
 // GET /metrics/cache — exposes hit/miss counters

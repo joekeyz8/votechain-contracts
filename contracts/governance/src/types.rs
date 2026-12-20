@@ -125,6 +125,16 @@ pub enum ContractError {
     InvalidTemplateId = 52,
     /// 53 – New quorum is below the configured minimum quorum floor (MIN_QUORUM_BPS)
     QuorumBelowFloor = 53,
+    /// 54 – Relayed vote signature is invalid or does not match the voter
+    InvalidSignature = 54,
+    /// 55 – Relayed vote payload has expired (expiry timestamp has passed)
+    RelayedVoteExpired = 55,
+    /// 56 – Relayed vote nonce has already been used (replay attempt)
+    NonceAlreadyUsed = 56,
+    /// 57 – Queued parameter change conflicts with another pending change to the same key
+    ParamConflict = 57,
+    /// 58 – No queued parameter change exists for the given sequence number
+    QueuedParamChangeNotFound = 58,
 }
 
 /// Different types of proposals the governance contract supports.
@@ -463,6 +473,19 @@ pub enum DataKey {
     /// `0` means use the default of `MIN_QUORUM_BPS` (10 = 0.1% of supply).
     /// Set during `initialize`; enforced by `update_quorum`.
     MinQuorumBps,
+
+    /// Last consumed relay nonce for a voter (persistent storage).
+    /// Key space: one entry per unique voter address. Used to prevent replay
+    /// of signed relayed votes.
+    RelayNonce(Address),
+
+    /// FIFO queue of pending parameter changes awaiting application (instance storage).
+    /// Key space: singleton — only one `ParamChangeQueue` entry exists.
+    ParamChangeQueue,
+
+    /// Index of the pending queued parameter change for a given config key (instance storage).
+    /// Key space: one entry per unique `ConfigKey`. Used for conflict detection.
+    PendingParamChange(ConfigKey),
 }
 
 #[contracttype]
@@ -506,4 +529,45 @@ pub struct ContractConfig {
     pub version: (u32, u32, u32),
     /// Minimum quorum floor in basis points (e.g. 10 = 0.1 % of total supply).
     pub min_quorum_bps: u32,
+}
+
+/// A vote payload signed by a voter and submitted on their behalf by a relayer.
+///
+/// The voter signs an off-chain message committing to `proposal_id`, `vote`,
+/// `nonce` and `expiry`; the relayer submits it to `relay_vote`, which
+/// verifies the signature, checks the nonce/expiry and records the vote.
+#[contracttype]
+#[derive(Clone, Debug)]
+pub struct RelayedVote {
+    /// Address of the voter whose vote is being relayed.
+    pub voter: Address,
+    /// Proposal the vote applies to.
+    pub proposal_id: u64,
+    /// The vote choice being cast.
+    pub vote: Vote,
+    /// Monotonically increasing nonce; must be greater than the last consumed
+    /// nonce for `voter` to prevent replay.
+    pub nonce: u64,
+    /// Unix timestamp after which this payload is no longer valid.
+    pub expiry: u64,
+    /// Signature over the canonical payload produced by `voter`.
+    pub signature: soroban_sdk::Bytes,
+}
+
+/// A parameter change waiting in the application queue.
+///
+/// Queued changes are applied in ascending `sequence` order. Only one pending
+/// change per [`ConfigKey`] may exist at a time; a conflicting enqueue is
+/// rejected with [`ContractError::ParamConflict`].
+#[contracttype]
+#[derive(Clone, Debug)]
+pub struct QueuedParamChange {
+    /// Monotonic sequence number determining application order.
+    pub sequence: u64,
+    /// Configuration key this change targets.
+    pub key: ConfigKey,
+    /// New value to apply when the change is executed.
+    pub value: u64,
+    /// ID of the proposal that produced this queued change.
+    pub proposal_id: u64,
 }

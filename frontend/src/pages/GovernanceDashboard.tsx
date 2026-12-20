@@ -20,6 +20,28 @@ type ProposalState = "Active" | "Passed" | "Rejected" | "Executed" | "Cancelled"
 
 type VoterStat = { address: string; total_weight: number };
 
+/** A single delegator -> delegate edge (issue #699). */
+type DelegationEdge = {
+  delegator: string;
+  delegate: string;
+  weight: number;
+};
+
+/** Shape returned by GET /api/governance/delegation-graph (issue #699). */
+interface DelegationGraphResponse {
+  edges: DelegationEdge[];
+  /** true when delegated power is concentrated above the configured threshold */
+  high_concentration: boolean;
+  /** share of delegated power held by the top delegate, 0..1 */
+  top_delegate_share?: number;
+}
+
+type DelegationGraph = {
+  edges: DelegationEdge[];
+  highConcentration: boolean;
+  topDelegateShare: number;
+};
+
 type Stats = {
   byState: Record<ProposalState, number>;
   participationOverTime: { date: string; rate: number }[];
@@ -33,6 +55,8 @@ type Stats = {
   avgQuorumFillRate: number;
   /** addresses that voted on > 50% of proposals (issue #104) */
   voterRetention: string[];
+  /** delegator -> delegate graph (issue #699) */
+  delegationGraph: DelegationGraph;
 };
 
 /** Shape returned by GET /api/governance/analytics (backend/src/routes/analytics.ts). */
@@ -65,7 +89,40 @@ async function fetchStats(): Promise<Stats> {
     passRate: analytics.pass_rate,
     avgQuorumFillRate: analytics.avg_quorum_fill_rate,
     voterRetention: analytics.voter_retention,
+    delegationGraph: await fetchDelegationGraph(),
   };
+}
+
+// ── Delegation graph fetcher (issue #699) ───────────────────────────────────
+
+async function fetchDelegationGraph(): Promise<DelegationGraph> {
+  try {
+    const res = await fetch("/api/governance/delegation-graph");
+    if (!res.ok) {
+      return { edges: [], highConcentration: false, topDelegateShare: 0 };
+    }
+    const data: DelegationGraphResponse = await res.json();
+    const edges = Array.isArray(data.edges) ? data.edges : [];
+    const totalWeight = edges.reduce((sum, e) => sum + e.weight, 0);
+    const byDelegate = new Map<string, number>();
+    for (const edge of edges) {
+      byDelegate.set(edge.delegate, (byDelegate.get(edge.delegate) ?? 0) + edge.weight);
+    }
+    const maxDelegateWeight = Math.max(0, ...byDelegate.values());
+    const topDelegateShare =
+      typeof data.top_delegate_share === "number"
+        ? data.top_delegate_share
+        : totalWeight > 0
+          ? maxDelegateWeight / totalWeight
+          : 0;
+    return {
+      edges,
+      highConcentration: Boolean(data.high_concentration),
+      topDelegateShare,
+    };
+  } catch {
+    return { edges: [], highConcentration: false, topDelegateShare: 0 };
+  }
 }
 
 // ── Minimal SVG pie chart ──────────────────────────────────────────────────
@@ -172,6 +229,156 @@ function LineChart({ data }: { data: { date: string; rate: number }[] }) {
   );
 }
 
+// ── Delegation graph (issue #699) ───────────────────────────────────────────
+
+const CONCENTRATION_THRESHOLD = 0.5;
+
+function DelegationGraphView({ graph }: { graph: DelegationGraph }) {
+  const [selectedIndex, setSelectedIndex] = useState<number>(0);
+  const nodeRefs = useRef<(SVGGElement | null)[]>([]);
+
+  const edges = graph.edges;
+  const flagged = graph.highConcentration || graph.topDelegateShare >= CONCENTRATION_THRESHOLD;
+
+  // Unique delegate nodes, ordered by total delegated weight (descending).
+  const delegateTotals = new Map<string, number>();
+  for (const edge of edges) {
+    delegateTotals.set(edge.delegate, (delegateTotals.get(edge.delegate) ?? 0) + edge.weight);
+  }
+  const delegates = Array.from(delegateTotals.entries())
+    .sort((a, b) => b[1] - a[1])
+    .map(([address]) => address);
+
+  const W = 360;
+  const H = Math.max(120, delegates.length * 48 + 24);
+  const delegateX = W - 90;
+  const delegatorX = 90;
+
+  function focusNode(index: number) {
+    const clamped = Math.max(0, Math.min(edges.length - 1, index));
+    setSelectedIndex(clamped);
+    nodeRefs.current[clamped]?.focus();
+  }
+
+  function handleKeyDown(event: React.KeyboardEvent<SVGGElement>, index: number) {
+    switch (event.key) {
+      case "ArrowDown":
+      case "ArrowRight":
+        event.preventDefault();
+        focusNode(index + 1);
+        break;
+      case "ArrowUp":
+      case "ArrowLeft":
+        event.preventDefault();
+        focusNode(index - 1);
+        break;
+      case "Home":
+        event.preventDefault();
+        focusNode(0);
+        break;
+      case "End":
+        event.preventDefault();
+        focusNode(edges.length - 1);
+        break;
+      case "Enter":
+      case " ":
+        event.preventDefault();
+        setSelectedIndex(index);
+        break;
+      default:
+        break;
+    }
+  }
+
+  if (edges.length === 0) {
+    return <p style={{ fontSize: 13, color: "#aaa" }}>No delegation activity recorded.</p>;
+  }
+
+  return (
+    <div>
+      {flagged && (
+        <div
+          role="alert"
+          aria-live="assertive"
+          style={{
+            background: "#4a1c1c",
+            border: "1px solid #ef5350",
+            color: "#ffcdd2",
+            borderRadius: 6,
+            padding: "10px 12px",
+            marginBottom: 12,
+            fontSize: 13,
+          }}
+        >
+          <strong>Warning:</strong> High concentration of delegated power detected — the top
+          delegate holds {Math.round(graph.topDelegateShare * 100)}% of delegated weight.
+        </div>
+      )}
+
+      <svg
+        width={W}
+        height={H}
+        role="group"
+        aria-label="Voter delegation graph: who delegates to whom"
+        style={{ display: "block", maxWidth: "100%" }}
+      >
+        {edges.map((edge, index) => {
+          const delegateIndex = delegates.indexOf(edge.delegate);
+          const y = 24 + index * 48;
+          const dy = 24 + delegateIndex * 48;
+          const isSelected = index === selectedIndex;
+          const edgeLabel = `${edge.delegator} delegates ${edge.weight.toLocaleString()} weight to ${edge.delegate}`;
+          return (
+            <g
+              key={`${edge.delegator}-${edge.delegate}-${index}`}
+              ref={(el) => {
+                nodeRefs.current[index] = el;
+              }}
+              tabIndex={0}
+              role="button"
+              aria-label={edgeLabel}
+              aria-pressed={isSelected}
+              onKeyDown={(event) => handleKeyDown(event, index)}
+              onClick={() => setSelectedIndex(index)}
+              onFocus={() => setSelectedIndex(index)}
+              style={{ cursor: "pointer", outline: "none" }}
+            >
+              <line
+                x1={delegatorX}
+                y1={y}
+                x2={delegateX}
+                y2={dy}
+                stroke={isSelected ? "#ffb74d" : "#42a5f5"}
+                strokeWidth={isSelected ? 2.5 : 1.5}
+                strokeOpacity={0.8}
+              />
+              <circle cx={delegatorX} cy={y} r={5} fill="#90caf9" />
+              <circle cx={delegateX} cy={dy} r={6} fill={isSelected ? "#ffb74d" : "#66bb6a"} />
+              <text x={delegatorX - 10} y={y + 4} textAnchor="end" fontSize={10} fill="#e0e0e0">
+                {edge.delegator.slice(0, 8)}…
+              </text>
+              <text x={delegateX + 10} y={dy + 4} textAnchor="start" fontSize={10} fill="#e0e0e0">
+                {edge.delegate.slice(0, 8)}…
+              </text>
+            </g>
+          );
+        })}
+      </svg>
+
+      <ul
+        aria-label="Delegation edges"
+        style={{ listStyle: "none", padding: 0, margin: "12px 0 0", fontSize: 12, color: "#aaa" }}
+      >
+        {edges.map((edge, index) => (
+          <li key={`${edge.delegator}-${edge.delegate}-list-${index}`}>
+            {edge.delegator} → {edge.delegate} ({edge.weight.toLocaleString()})
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
 // ── Stat tile (issue #104 metrics) ──────────────────────────────────────────
 
 function StatTile({ label, value }: { label: string; value: string }) {
@@ -275,6 +482,12 @@ export function GovernanceDashboard() {
           <p style={{ fontSize: 13, color: "#aaa" }}>
             Average across all finalized proposals
           </p>
+        </section>
+
+        {/* Delegation graph (issue #699) */}
+        <section aria-labelledby="delegation-heading" style={{ ...cardStyle, gridColumn: "1 / -1" }}>
+          <h2 id="delegation-heading" style={h2Style}>Voter Delegation Graph</h2>
+          <DelegationGraphView graph={stats.delegationGraph} />
         </section>
 
         {/* Top 10 voters */}

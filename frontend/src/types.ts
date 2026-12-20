@@ -72,3 +72,37 @@ export interface Proposal {
   totalWeight: number;
   votes: VoteRecord[];
 }
+
+/**
+ * A single aggregated rationale entry in a proposal's voter's guide (#702).
+ * Rationale comments are grouped by `commentHash` and weighted by the voting
+ * power of the voters who attached them.
+ */
+export interface VoterGuideEntry {
+  /** Off-chain comment reference (IPFS CID) shared by the grouped votes. */
+  commentHash: string;
+  /** Sum of voting power of all votes that attached this rationale. */
+  totalWeight: number;
+  /** Fraction of the proposal's total vote weight this rationale represents (0..1). */
+  share: number;
+  /** Number of votes that attached this rationale. */
+  voterCount: number;
+  /** Breakdown of the aggregated weight by vote type. */
+  weightByType: Record<VoteRecord['type'], number>;
+}
+
+/**
+ * Aggregated voter's guide for a proposal, as returned by the backend
+ * rationale aggregation endpoint (#702).
+ */
+export interface VoterGuide {
+  proposalId: string;
+  /** Total voting power across all votes considered for the guide. */
+  totalWeight: number;
+  /** Rationale entries ordered by descending `totalWeight`. */
+  entries: VoterGuideEntry[];
+  /** Number of votes that did not attach a rationale. */
+  votesWithoutRationale: number;
+  /** ISO timestamp of when the guide was last aggregated. */
+  updatedAt: string;
+}

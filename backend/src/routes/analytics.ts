@@ -13,7 +13,7 @@
 // limitations under the License.
 
 import { Router, Request, Response } from "express";
-import { getGovernanceAnalytics } from "../services/analyticsService";
+import { getGovernanceAnalytics, getDelegationGraph } from "../services/analyticsService";
 import { getAnalyticsDb, readBuckets } from "../services/analyticsBucketService";
 import { getRedis } from "../middleware/redisCache";
 import { aggregateIntoBuckets, BucketGranularity } from "../services/analyticsAggregation";
@@ -35,6 +35,24 @@ router.get("/governance/analytics", async (_req: Request, res: Response) => {
     return res.json(analytics);
   } catch (error) {
     console.error("[Analytics] Error computing governance analytics:", error);
+    return res.status(500).json({ error: "Internal server error" });
+  }
+});
+
+/**
+ * GET /governance/delegation-graph
+ *
+ * Returns the voter delegation graph (#699): edges of delegator -> delegate
+ * plus concentration metrics. `concentration.flagged` is true when the top
+ * delegate's share of delegated power exceeds the configured threshold, so
+ * the dashboard can surface a high-concentration warning.
+ */
+router.get("/governance/delegation-graph", async (_req: Request, res: Response) => {
+  try {
+    const graph = await getDelegationGraph(getRedis());
+    return res.json(graph);
+  } catch (error) {
+    console.error("[Analytics] Error computing delegation graph:", error);
     return res.status(500).json({ error: "Internal server error" });
   }
 });

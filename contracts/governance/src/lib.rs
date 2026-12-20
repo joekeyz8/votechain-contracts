@@ -42,8 +42,9 @@ mod test_factories;
 #[cfg(test)]
 mod test_migration;
 
-use soroban_sdk::{contract, contractclient, contractimpl, token, Address, Env, String, Vec};
+use soroban_sdk::{contract, contractclient, contractimpl, token, Address, Bytes, BytesN, Env, String, Vec};
 use types::{ConfigKey, ContractConfig, ContractError, ContractState, ProposalState, ProposalType, Proposal, ProposalTemplate, TemplateProposalParams, Vote, VoteRecord};
+use types::QueuedParameterChange;
 use storage::{
     clear_delegation, clear_pending_admin, count_active_proposals, decrement_active_proposals,
     get_admin, get_admin_transfer_expiry, get_contract_state, get_delegation, get_last_proposal,
@@ -51,8 +52,9 @@ use storage::{
     get_min_quorum_bps, get_pending_admin, get_previous_wasm_hash, get_proposal_cooldown,
     get_restrict_admin_vote, get_timelock_duration, get_version, get_vote_record,
     get_voter_snapshot, get_voting_token, has_extended, has_voted, has_template,
-    increment_active_proposals, is_initialized, is_paused, load_proposal, load_template,
-    mark_extended, mark_voted, next_id, remove_template, save_proposal, save_template,
+    has_used_nonce, increment_active_proposals, is_initialized, is_paused, load_proposal,
+    load_template, mark_extended, mark_nonce_used, mark_voted, next_id, remove_template,
+    save_proposal, save_template, get_parameter_queue, set_parameter_queue,
     save_vote_record, save_voter_snapshot, set_admin, set_admin_transfer_expiry,
     set_contract_state, set_delegation, set_last_proposal, set_max_active_proposals,
     set_max_duration, set_min_duration, set_min_proposal_balance, set_min_quorum_bps,
@@ -406,6 +408,69 @@ impl GovernanceContract {
         }
     }
 
+    /// Casts a vote on behalf of `voter` via a relayer (gasless voting, issue #697).
+    ///
+    /// The voter signs a canonical payload off-chain and a relayer submits it,
+    /// paying the transaction fee. The contract verifies the signature, enforces
+    /// a per-voter nonce (replay protection) and an expiry, then records the
+    /// vote exactly as [`cast_vote`] does.
+    ///
+    /// # Canonical payload
+    /// The signed message is the concatenation of:
+    /// `proposal_id (8 bytes BE) || vote tag (1 byte) || nonce (8 bytes BE) || expiry (8 bytes BE)`
+    ///
+    /// # Trust model
+    /// The relayer cannot alter the vote: any change to `proposal_id`, `vote`,
+    /// `nonce` or `expiry` invalidates the signature. The relayer only pays fees
+    /// and chooses when to submit (before `expiry`).
+    ///
+    /// # Errors
+    /// - [`ContractError::InvalidAddress`] if `voter` is the zero address.
+    /// - [`ContractError::ContractPaused`] if the contract is paused.
+    /// - [`ContractError::InvalidSignature`] if the signature does not verify.
+    /// - [`ContractError::SignatureExpired`] if `expiry` is in the past.
+    /// - [`ContractError::NonceAlreadyUsed`] if the nonce was already consumed.
+    /// - Plus all errors documented on [`cast_vote`].
+    pub fn cast_vote_relayed(
+        env: Env,
+        voter: Address,
+        proposal_id: u64,
+        vote: Vote,
+        nonce: u64,
+        expiry: u64,
+        signature: BytesN<64>,
+    ) -> Result<(), ContractError> {
+        require_non_zero_address(&env, &voter)?;
+        if is_paused(&env) {
+            return Err(ContractError::ContractPaused);
+        }
+        let now = env.ledger().timestamp();
+        if expiry <= now {
+            return Err(ContractError::SignatureExpired);
+        }
+        if has_used_nonce(&env, &voter, nonce) {
+            return Err(ContractError::NonceAlreadyUsed);
+        }
+
+        // Build the canonical payload and verify the voter's signature.
+        let mut payload = [0u8; 25];
+        payload[0..8].copy_from_slice(&proposal_id.to_be_bytes());
+        payload[8] = match vote {
+            Vote::Yes => 1,
+            Vote::No => 2,
+            Vote::Abstain => 3,
+        };
+        payload[9..17].copy_from_slice(&nonce.to_be_bytes());
+        payload[17..25].copy_from_slice(&expiry.to_be_bytes());
+        let payload_bytes = Bytes::from_slice(&env, &payload);
+        env.crypto().ed25519_verify(&voter, &payload_bytes, &signature);
+
+        // Consume the nonce before recording the vote so a replay cannot succeed.
+        mark_nonce_used(&env, &voter, nonce);
+
+        Self::record_vote(&env, voter, proposal_id, vote, None)
+    }
+
     /// Casts a vote on an active proposal.
     ///
     /// # Errors
@@ -450,7 +515,18 @@ impl GovernanceContract {
             }
         }
 
-        let proposal = load_proposal(&env, proposal_id)?;
+        Self::record_vote(&env, voter, proposal_id, vote, comment_hash)
+    }
+
+    /// Shared vote-recording logic used by [`cast_vote`] and [`cast_vote_relayed`].
+    fn record_vote(
+        env: &Env,
+        voter: Address,
+        proposal_id: u64,
+        vote: Vote,
+        comment_hash: Option<String>,
+    ) -> Result<(), ContractError> {
+        let proposal = load_proposal(env, proposal_id)?;
         if proposal.state != ProposalState::Active {
             return Err(ContractError::ProposalNotActive);
         }
@@ -462,30 +538,30 @@ impl GovernanceContract {
         if now >= proposal.end_time {
             return Err(ContractError::VotingPeriodEnded);
         }
-        if has_voted(&env, proposal_id, &voter) {
+        if has_voted(env, proposal_id, &voter) {
             return Err(ContractError::AlreadyVoted);
         }
 
         // Delegation guard: a delegator cannot vote directly while their power
         // is delegated.  They must call undelegate() first if they wish to vote.
-        if get_delegation(&env, &voter).is_some() {
+        if get_delegation(env, &voter).is_some() {
             return Err(ContractError::VotingPowerDelegated);
         }
 
-        if get_restrict_admin_vote(&env) {
-            let admin = get_admin(&env)?;
+        if get_restrict_admin_vote(env) {
+            let admin = get_admin(env)?;
             if voter == admin && proposal.proposer == admin {
                 return Err(ContractError::AdminVoteRestricted);
             }
         }
 
-        let token_client = token::Client::new(&env, &get_voting_token(&env)?);
+        let token_client = token::Client::new(env, &get_voting_token(env)?);
         // Snapshot: capture the voter's own balance at vote time.
-        let own_weight = match get_voter_snapshot(&env, proposal_id, &voter) {
+        let own_weight = match get_voter_snapshot(env, proposal_id, &voter) {
             Some(w) => w,
             None => {
                 let live = token_client.balance(&voter);
-                save_voter_snapshot(&env, proposal_id, &voter, live);
+                save_voter_snapshot(env, proposal_id, &voter, live);
                 live
             }
         };
@@ -533,9 +609,9 @@ impl GovernanceContract {
             }
         }
 
-        mark_voted(&env, proposal_id, &voter);
+        mark_voted(env, proposal_id, &voter);
         save_vote_record(
-            &env,
+            env,
             proposal_id,
             &voter,
             &VoteRecord {
@@ -544,10 +620,10 @@ impl GovernanceContract {
                 comment_hash: comment_hash.clone(),
             },
         );
-        save_proposal(&env, &proposal);
-        events::vote_cast(&env, proposal_id, &voter, &vote, weight, own_weight);
+        save_proposal(env, &proposal);
+        events::vote_cast(env, proposal_id, &voter, &vote, weight, own_weight);
         if let Some(hash) = comment_hash {
-            events::vote_comment_attached(&env, proposal_id, &voter, &hash);
+            events::vote_comment_attached(env, proposal_id, &voter, &hash);
         }
         Ok(())
     }
@@ -676,15 +752,75 @@ impl GovernanceContract {
             return Err(ContractError::TimelockNotExpired);
         }
 
-        // Apply parameter changes if this is a ParameterChange proposal
+        // Parameter changes are enqueued rather than applied immediately (issue #698).
+        // They are applied in FIFO order via `apply_queued_parameter_changes`.
         if let ProposalType::ParameterChange { key, value } = &proposal.proposal_type {
-            Self::apply_parameter_change(&env, key, *value)?;
+            Self::enqueue_parameter_change(&env, proposal_id, key, *value)?;
         }
 
         proposal.state = ProposalState::Executed;
         save_proposal(&env, &proposal);
         events::proposal_executed(&env, proposal_id);
         Ok(())
+    }
+
+    /// Enqueues a parameter change for ordered application (issue #698).
+    ///
+    /// Rejects the change if another pending (not yet applied) entry targets the
+    /// same configuration key, preventing conflicting parameter changes.
+    fn enqueue_parameter_change(
+        env: &Env,
+        proposal_id: u64,
+        key: &ConfigKey,
+        value: u64,
+    ) -> Result<(), ContractError> {
+        let mut queue = get_parameter_queue(env);
+        for entry in queue.iter() {
+            if entry.key == *key {
+                return Err(ContractError::ConflictingParameterChange);
+            }
+        }
+        queue.push_back(QueuedParameterChange {
+            proposal_id,
+            key: key.clone(),
+            value,
+        });
+        set_parameter_queue(env, &queue);
+        Ok(())
+    }
+
+    /// Applies all queued parameter changes in FIFO order and clears the queue.
+    ///
+    /// Only the admin may call this. Changes are applied in the order they were
+    /// enqueued; if any application fails the whole call reverts.
+    ///
+    /// # Errors
+    /// - [`ContractError::InvalidAddress`] if `admin` is the zero address.
+    /// - [`ContractError::NotAdmin`] if `admin` does not match the stored admin.
+    /// - [`ContractError::ContractPaused`] if the contract is paused.
+    pub fn apply_queued_parameter_changes(
+        env: Env,
+        admin: Address,
+    ) -> Result<(), ContractError> {
+        admin.require_auth();
+        require_non_zero_address(&env, &admin)?;
+        if is_paused(&env) {
+            return Err(ContractError::ContractPaused);
+        }
+        if get_admin(&env)? != admin {
+            return Err(ContractError::NotAdmin);
+        }
+        let queue = get_parameter_queue(&env);
+        for entry in queue.iter() {
+            Self::apply_parameter_change(&env, &entry.key, entry.value)?;
+        }
+        set_parameter_queue(&env, &Vec::new(&env));
+        Ok(())
+    }
+
+    /// Returns the current pending parameter-change queue in FIFO order.
+    pub fn get_parameter_queue(env: Env) -> Vec<QueuedParameterChange> {
+        storage::get_parameter_queue(&env)
     }
 
     /// Emergency override for parameter changes. Only the admin may call this.

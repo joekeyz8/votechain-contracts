@@ -19,7 +19,7 @@
  * new #104 participation/pass-rate/retention stat tiles.
  */
 import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest';
-import { render, screen, waitFor } from '@testing-library/react';
+import { render, screen, waitFor, fireEvent } from '@testing-library/react';
 import { GovernanceDashboard } from '../pages/GovernanceDashboard';
 
 // Mock response shape matching GET /api/governance/analytics
@@ -32,6 +32,39 @@ const MOCK_ANALYTICS = {
   by_state: { Active: 3, Passed: 12, Rejected: 5, Executed: 10, Cancelled: 2 },
   computed_at: '2026-01-01T00:00:00.000Z',
 };
+
+// Mock response shape matching GET /api/governance/delegation-graph (#699).
+const MOCK_DELEGATION_GRAPH = {
+  nodes: [
+    { id: 'GDELEGATOR1', label: 'GDELE...TOR1', delegated_power: 10 },
+    { id: 'GDELEGATOR2', label: 'GDELE...TOR2', delegated_power: 5 },
+    { id: 'GDELEGATEE1', label: 'GDELE...TEE1', delegated_power: 15 },
+  ],
+  edges: [
+    { from: 'GDELEGATOR1', to: 'GDELEGATEE1', weight: 10 },
+    { from: 'GDELEGATOR2', to: 'GDELEGATEE1', weight: 5 },
+  ],
+  high_concentration: true,
+  concentration_threshold: 0.5,
+  computed_at: '2026-01-01T00:00:00.000Z',
+};
+
+const MOCK_DELEGATION_GRAPH_LOW_CONCENTRATION = {
+  ...MOCK_DELEGATION_GRAPH,
+  high_concentration: false,
+};
+
+function mockFetchWithDelegationGraph(graph = MOCK_DELEGATION_GRAPH) {
+  vi.stubGlobal(
+    'fetch',
+    vi.fn().mockImplementation((url: string) => {
+      if (String(url).includes('delegation-graph')) {
+        return Promise.resolve({ ok: true, json: async () => graph });
+      }
+      return Promise.resolve({ ok: true, json: async () => MOCK_ANALYTICS });
+    })
+  );
+}
 
 // ── Tests ─────────────────────────────────────────────────────
 
@@ -128,5 +161,77 @@ describe('GovernanceDashboard', () => {
       expect(screen.getByText(/last updated/i)).toBeInTheDocument()
     );
     expect(screen.getByText(/refreshes every 60s/i)).toBeInTheDocument();
+  });
+
+  describe('delegation graph (#699)', () => {
+    it('fetches the delegation graph endpoint', async () => {
+      mockFetchWithDelegationGraph();
+      render(<GovernanceDashboard />);
+      await waitFor(() =>
+        expect(fetch).toHaveBeenCalledWith('/api/governance/delegation-graph')
+      );
+    });
+
+    it('renders the delegation graph section with its edges', async () => {
+      mockFetchWithDelegationGraph();
+      render(<GovernanceDashboard />);
+      const graph = await screen.findByRole('group', {
+        name: /voter delegation graph/i,
+      });
+      expect(graph).toBeInTheDocument();
+      // Both delegation edges are rendered as labelled items.
+      expect(
+        screen.getByText(/GDELE\.\.\.TOR1\s*→\s*GDELE\.\.\.TEE1/)
+      ).toBeInTheDocument();
+      expect(
+        screen.getByText(/GDELE\.\.\.TOR2\s*→\s*GDELE\.\.\.TEE1/)
+      ).toBeInTheDocument();
+    });
+
+    it('flags high concentration of delegated power when the API reports it', async () => {
+      mockFetchWithDelegationGraph();
+      render(<GovernanceDashboard />);
+      expect(
+        await screen.findByRole('alert', { name: /high concentration/i })
+      ).toBeInTheDocument();
+      expect(
+        screen.getByText(/high concentration of delegated power/i)
+      ).toBeInTheDocument();
+    });
+
+    it('does not show the concentration warning when concentration is low', async () => {
+      mockFetchWithDelegationGraph(MOCK_DELEGATION_GRAPH_LOW_CONCENTRATION);
+      render(<GovernanceDashboard />);
+      await screen.findByRole('group', { name: /voter delegation graph/i });
+      expect(
+        screen.queryByText(/high concentration of delegated power/i)
+      ).not.toBeInTheDocument();
+    });
+
+    it('supports keyboard navigation across graph nodes with arrow keys', async () => {
+      mockFetchWithDelegationGraph();
+      render(<GovernanceDashboard />);
+      const graph = await screen.findByRole('group', {
+        name: /voter delegation graph/i,
+      });
+      const nodes = screen.getAllByRole('button', { name: /GDELE\.\.\./ });
+      expect(nodes.length).toBeGreaterThan(1);
+
+      // First node is focusable and receives focus on Tab.
+      nodes[0].focus();
+      expect(nodes[0]).toHaveFocus();
+
+      // ArrowRight moves focus to the next node.
+      fireEvent.keyDown(graph, { key: 'ArrowRight' });
+      expect(nodes[1]).toHaveFocus();
+
+      // ArrowLeft moves focus back to the previous node.
+      fireEvent.keyDown(graph, { key: 'ArrowLeft' });
+      expect(nodes[0]).toHaveFocus();
+
+      // ArrowLeft from the first node wraps to the last node.
+      fireEvent.keyDown(graph, { key: 'ArrowLeft' });
+      expect(nodes[nodes.length - 1]).toHaveFocus();
+    });
   });
 });

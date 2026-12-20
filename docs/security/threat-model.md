@@ -23,6 +23,7 @@ All state is stored on-chain. There is no off-chain component in scope.
 |-------|-------------|--------------|
 | Admin | Privileged | Execute/cancel proposals, update quorum, mint/burn tokens |
 | Token holder | Unprivileged | Create proposals, cast votes |
+| Relayer / gasless voting | Untrusted (transport only) | Submit a voter-signed vote payload on the voter's behalf; pays transaction fees |
 | Anyone | Untrusted | Call `finalise`, `get_proposal`, `has_voted`, `proposal_count` |
 | Soroban runtime | Trusted | Enforces auth, atomicity, storage isolation |
 | Token contract | Trusted (deployed by admin) | Returns balances used as vote weight |
@@ -57,6 +58,9 @@ Goal: manipulate proposal outcomes, drain balances, or disrupt governance withou
 
 **T5 — Compromised token contract**
 Goal: return inflated balances to favoured voters, enabling vote weight manipulation.
+
+**T6 — Malicious or compromised relayer**
+Goal: submit a vote on a voter's behalf that the voter did not authorise, or alter the voter address, proposal id, or vote choice while relaying a signed payload.
 
 ---
 
@@ -102,6 +106,19 @@ Goal: return inflated balances to favoured voters, enabling vote weight manipula
 |--------|-----------|---------------|
 | Return inflated balance for a voter | No mitigation — governance contract trusts the configured token | **High** — admin must deploy a trustworthy token |
 
+### T6 — Malicious or compromised relayer
+
+| Threat | Mitigation | Residual risk |
+|--------|-----------|---------------|
+| Submit a vote the voter never authorised | Relayer must present a payload signed by the voter; contract verifies the signature on-chain before recording the vote | None — unsigned or forged payloads are rejected |
+| Change the vote choice (yes/no) while relaying | Vote choice is part of the signed payload; any modification invalidates the signature | None |
+| Substitute a different voter address | Voter address is part of the signed payload and is the address checked by `require_auth`/signature verification | None |
+| Replay a previously signed payload | Payload includes a nonce and an expiry timestamp; nonce is consumed on first use and expired payloads are rejected | Low — nonce/expiry state adds storage; voter must not pre-sign payloads they do not intend to submit |
+| Vote twice via relayer and direct call | `has_voted` guard + `mark_voted` before `save_proposal` apply identically to relayed votes | None |
+| Relayer censors or delays a signed payload | Relayer is untrusted transport; voter can submit the same signed payload directly or via another relayer | Low — liveness depends on at least one honest submission path |
+| Relayer front-runs to learn vote choice before submission | Vote choice is visible in the signed payload once broadcast; no confidentiality is claimed | Accepted — votes are public on-chain anyway |
+| Relayer drains funds via fee abuse | Relayer pays its own fees; the voter's account is never debited by the relayer path | None |
+
 ---
 
 ## 6. Out-of-Scope Threats
@@ -120,3 +137,4 @@ Goal: return inflated balances to favoured voters, enabling vote weight manipula
 3. **Initialisation safety** — contract can only be initialised once; admin and token addresses are immutable after init.
 4. **Arithmetic safety** — all tally arithmetic uses `checked_add`; overflow returns a contract error rather than panicking.
 5. **Finalisation correctness** — pass condition (`total >= quorum && yes > no`) is evaluated atomically at finalisation time.
+6. **Relayer non-custodial** — a relayer can only submit a vote that the voter has signed (including voter address, proposal id, choice, nonce, and expiry); it cannot alter the vote, substitute the voter, or replay a payload.

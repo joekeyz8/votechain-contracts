@@ -246,3 +246,332 @@ export async function invalidateAnalyticsCache(redisClient: MaybeRedisClient): P
   if (!redisClient?.isOpen) return;
   await redisClient.del(ANALYTICS_CACHE_KEY);
 }
+
+// ---------------------------------------------------------------------------
+// Voter's guide — rationale aggregation (#702)
+// ---------------------------------------------------------------------------
+
+/** Minimal per-vote shape needed to aggregate rationale for a proposal. */
+export interface VoteWithRationale {
+  voter: string;
+  /** Voting power of this vote (token balance / delegated weight). */
+  weight: number;
+  /** Hash of the attached rationale comment, or null when none was attached. */
+  commentHash: string | null;
+}
+
+/** One aggregated rationale entry in a proposal's voter's guide. */
+export interface VoterGuideEntry {
+  commentHash: string;
+  /** Sum of voting power of all votes referencing this rationale. */
+  totalWeight: number;
+  /** totalWeight / total voting power across all votes on the proposal (0..1). */
+  share: number;
+  /** Number of distinct voters referencing this rationale. */
+  voterCount: number;
+  /** A small sample of voter addresses (sorted) for display. */
+  sampleVoters: string[];
+}
+
+export interface VoterGuide {
+  proposalId: string;
+  /** Total voting power across all votes on the proposal. */
+  totalVotingPower: number;
+  /** Rationale entries, sorted by totalWeight descending. */
+  entries: VoterGuideEntry[];
+  /** Number of votes that carried no rationale. */
+  votesWithoutRationale: number;
+  computed_at: string;
+}
+
+const VOTER_GUIDE_SAMPLE_SIZE = 5;
+
+/**
+ * Aggregates vote rationale for a single proposal, weighted by voting power.
+ *
+ * Votes without a commentHash are counted in `votesWithoutRationale` but do
+ * not produce a guide entry.  Entries are sorted by total voting power
+ * descending (ties broken by commentHash for deterministic output).
+ *
+ * Pure function: callers can re-invoke it whenever new votes are cast to
+ * refresh the guide.
+ */
+export function aggregateVoterGuide(
+  proposalId: string,
+  votes: Iterable<VoteWithRationale>,
+  now: Date = new Date()
+): VoterGuide {
+  interface Bucket {
+    totalWeight: number;
+    voters: Set<string>;
+  }
+  const buckets = new Map<string, Bucket>();
+  let totalVotingPower = 0;
+  let votesWithoutRationale = 0;
+
+  for (const vote of votes) {
+    const weight = Number.isFinite(vote.weight) && vote.weight > 0 ? vote.weight : 0;
+    totalVotingPower += weight;
+    if (!vote.commentHash) {
+      votesWithoutRationale++;
+      continue;
+    }
+    let bucket = buckets.get(vote.commentHash);
+    if (!bucket) {
+      bucket = { totalWeight: 0, voters: new Set() };
+      buckets.set(vote.commentHash, bucket);
+    }
+    bucket.totalWeight += weight;
+    bucket.voters.add(vote.voter);
+  }
+
+  const entries: VoterGuideEntry[] = [...buckets.entries()]
+    .map(([commentHash, bucket]) => ({
+      commentHash,
+      totalWeight: bucket.totalWeight,
+      share: totalVotingPower > 0 ? bucket.totalWeight / totalVotingPower : 0,
+      voterCount: bucket.voters.size,
+      sampleVoters: [...bucket.voters].sort().slice(0, VOTER_GUIDE_SAMPLE_SIZE),
+    }))
+    .sort((a, b) => b.totalWeight - a.totalWeight || a.commentHash.localeCompare(b.commentHash));
+
+  return {
+    proposalId,
+    totalVotingPower,
+    entries,
+    votesWithoutRationale,
+    computed_at: now.toISOString(),
+  };
+}
+
+/**
+ * Data-source integration point for a proposal's votes (with rationale).
+ *
+ * Replace with a real query against the indexer database, e.g.:
+ *
+ *   SELECT voter, weight, comment_hash FROM votes WHERE proposal_id = $1
+ *
+ * Yields nothing when no data source is configured.
+ */
+async function* streamVotesWithRationaleForProposal(
+  _proposalId: string
+): AsyncIterable<VoteWithRationale> {
+  // Production: stream rows from the indexer DB for the given proposal.
+}
+
+/**
+ * Computes (or returns cached) the voter's guide for a proposal (#702).
+ *
+ * The guide is recomputed from the vote stream on every call, so it reflects
+ * newly cast votes as soon as they are indexed.  Cache entries are keyed per
+ * proposal and invalidated by `invalidateVoterGuideCache`.
+ */
+export async function getVoterGuide(
+  proposalId: string,
+  redisClient: MaybeRedisClient
+): Promise<VoterGuide> {
+  const cacheKey = `${VOTER_GUIDE_CACHE_PREFIX}${proposalId}`;
+  if (redisClient?.isOpen) {
+    const cached = await redisClient.get(cacheKey);
+    if (cached) {
+      return JSON.parse(cached) as VoterGuide;
+    }
+  }
+
+  const votes: VoteWithRationale[] = [];
+  for await (const vote of streamVotesWithRationaleForProposal(proposalId)) {
+    votes.push(vote);
+  }
+
+  const guide = aggregateVoterGuide(proposalId, votes);
+
+  if (redisClient?.isOpen) {
+    await redisClient.setEx(cacheKey, CACHE_TTL_SECONDS, JSON.stringify(guide));
+  }
+
+  return guide;
+}
+
+/** Invalidates the cached voter's guide for a proposal when a new vote is indexed. */
+export async function invalidateVoterGuideCache(
+  redisClient: MaybeRedisClient,
+  proposalId: string
+): Promise<void> {
+  if (!redisClient?.isOpen) return;
+  await redisClient.del(`${VOTER_GUIDE_CACHE_PREFIX}${proposalId}`);
+}
+
+const VOTER_GUIDE_CACHE_PREFIX = "analytics:voter-guide:";
+
+// ---------------------------------------------------------------------------
+// Delegation graph — concentration analysis (#699)
+// ---------------------------------------------------------------------------
+
+/** A single delegation edge: `delegator` delegates their power to `delegate`. */
+export interface DelegationEdge {
+  delegator: string;
+  delegate: string;
+  /** Voting power delegated along this edge. */
+  weight: number;
+}
+
+/** Per-delegate aggregated delegated power. */
+export interface DelegatePower {
+  delegate: string;
+  totalDelegatedPower: number;
+  /** totalDelegatedPower / total delegated power across all delegates (0..1). */
+  share: number;
+  /** Number of delegators pointing at this delegate. */
+  delegatorCount: number;
+}
+
+export interface DelegationConcentration {
+  /** True when the top delegate(s) exceed the configured threshold. */
+  highConcentration: boolean;
+  /** The threshold (0..1) used for the flag. */
+  threshold: number;
+  /** Share of total delegated power held by the single largest delegate. */
+  topDelegateShare: number;
+  /** Share of total delegated power held by the top N delegates. */
+  topNShare: number;
+  /** N used for topNShare. */
+  topN: number;
+  /** Delegates exceeding the threshold individually (sorted by power desc). */
+  flaggedDelegates: DelegatePower[];
+}
+
+export interface DelegationGraph {
+  edges: DelegationEdge[];
+  /** Delegates sorted by total delegated power descending. */
+  delegates: DelegatePower[];
+  totalDelegatedPower: number;
+  concentration: DelegationConcentration;
+  computed_at: string;
+}
+
+/** Default concentration threshold: a single delegate holding > 33% of power. */
+export const DEFAULT_CONCENTRATION_THRESHOLD = 1 / 3;
+/** Default N for the top-N concentration summary. */
+export const DEFAULT_CONCENTRATION_TOP_N = 3;
+
+/**
+ * Data-source integration point for on-chain delegation state.
+ *
+ * Replace with a real query against the indexer database, e.g.:
+ *
+ *   SELECT delegator, delegate, weight FROM delegations
+ *
+ * Yields nothing when no data source is configured.
+ */
+async function* streamDelegationEdgesFromIndexer(): AsyncIterable<DelegationEdge> {
+  // Production: stream rows from the indexer DB.
+}
+
+/**
+ * Builds the delegation graph and flags high concentration of delegated power.
+ *
+ * Pure function: edges are aggregated per delegate, shares are computed
+ * against the total delegated power, and concentration is flagged when any
+ * single delegate's share exceeds `threshold` (default 33%) or when the top
+ * `topN` delegates together exceed `threshold`.
+ */
+export function computeDelegationGraph(
+  edges: Iterable<DelegationEdge>,
+  options: { threshold?: number; topN?: number; now?: Date } = {}
+): DelegationGraph {
+  const threshold = options.threshold ?? DEFAULT_CONCENTRATION_THRESHOLD;
+  const topN = options.topN ?? DEFAULT_CONCENTRATION_TOP_N;
+  const now = options.now ?? new Date();
+
+  const edgeList: DelegationEdge[] = [];
+  const powerByDelegate = new Map<string, { power: number; delegators: Set<string> }>();
+  let totalDelegatedPower = 0;
+
+  for (const edge of edges) {
+    const weight = Number.isFinite(edge.weight) && edge.weight > 0 ? edge.weight : 0;
+    edgeList.push({ ...edge, weight });
+    totalDelegatedPower += weight;
+
+    let entry = powerByDelegate.get(edge.delegate);
+    if (!entry) {
+      entry = { power: 0, delegators: new Set() };
+      powerByDelegate.set(edge.delegate, entry);
+    }
+    entry.power += weight;
+    entry.delegators.add(edge.delegator);
+  }
+
+  const delegates: DelegatePower[] = [...powerByDelegate.entries()]
+    .map(([delegate, entry]) => ({
+      delegate,
+      totalDelegatedPower: entry.power,
+      share: totalDelegatedPower > 0 ? entry.power / totalDelegatedPower : 0,
+      delegatorCount: entry.delegators.size,
+    }))
+    .sort(
+      (a, b) =>
+        b.totalDelegatedPower - a.totalDelegatedPower || a.delegate.localeCompare(b.delegate)
+    );
+
+  const topDelegateShare = delegates.length > 0 ? delegates[0].share : 0;
+  const topNShare = delegates.slice(0, topN).reduce((sum, d) => sum + d.share, 0);
+  const flaggedDelegates = delegates.filter((d) => d.share > threshold);
+
+  const concentration: DelegationConcentration = {
+    highConcentration: topDelegateShare > threshold || topNShare > threshold,
+    threshold,
+    topDelegateShare,
+    topNShare,
+    topN,
+    flaggedDelegates,
+  };
+
+  return {
+    edges: edgeList,
+    delegates,
+    totalDelegatedPower,
+    concentration,
+    computed_at: now.toISOString(),
+  };
+}
+
+/**
+ * Computes (or returns cached) the delegation graph for the dashboard (#699).
+ *
+ * Degrades to an empty graph when no delegation data is available.
+ */
+export async function getDelegationGraph(
+  redisClient: MaybeRedisClient,
+  options: { threshold?: number; topN?: number } = {}
+): Promise<DelegationGraph> {
+  const cacheKey = `${DELEGATION_GRAPH_CACHE_PREFIX}${options.threshold ?? ""}:${options.topN ?? ""}`;
+  if (redisClient?.isOpen) {
+    const cached = await redisClient.get(cacheKey);
+    if (cached) {
+      return JSON.parse(cached) as DelegationGraph;
+    }
+  }
+
+  const edges: DelegationEdge[] = [];
+  for await (const edge of streamDelegationEdgesFromIndexer()) {
+    edges.push(edge);
+  }
+
+  const graph = computeDelegationGraph(edges, options);
+
+  if (redisClient?.isOpen) {
+    await redisClient.setEx(cacheKey, CACHE_TTL_SECONDS, JSON.stringify(graph));
+  }
+
+  return graph;
+}
+
+/** Invalidates cached delegation graphs when delegation state changes. */
+export async function invalidateDelegationGraphCache(
+  redisClient: MaybeRedisClient
+): Promise<void> {
+  if (!redisClient?.isOpen) return;
+  await redisClient.del(`${DELEGATION_GRAPH_CACHE_PREFIX}*`);
+}
+
+const DELEGATION_GRAPH_CACHE_PREFIX = "analytics:delegation-graph:";
