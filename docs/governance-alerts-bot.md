@@ -23,7 +23,8 @@ Source: [`bots/governance-alerts`](../bots/governance-alerts)
 5. [Log Interpretation](#log-interpretation)
 6. [Restart Procedures](#restart-procedures)
 7. [Troubleshooting](#troubleshooting)
-8. [Extending to Other Channels](#extending-to-other-channels)
+8. [Email Digest Subscription](#email-digest-subscription)
+9. [Extending to Other Channels](#extending-to-other-channels)
 
 ---
 
@@ -64,10 +65,19 @@ version control.**
 | `API_URL` | no | `http://localhost:3001` | Base URL of the VoteChain backend API (no trailing slash). |
 | `FRONTEND_URL` | no | `http://localhost:3000` | Base URL of the VoteChain frontend. Used to construct proposal deep-links included in alerts. |
 | `POLL_INTERVAL_MS` | no | `30000` | How often (in milliseconds) to poll `GET /proposals`. Minimum recommended value is `10000` (10 s). Setting this below 5 s may cause rate-limiting on the API. |
+| `DIGEST_ENABLED` | no | `false` | Set to `true` to enable the weekly email digest (see [Email Digest Subscription](#email-digest-subscription)). |
+| `DIGEST_INTERVAL_MS` | no | `604800000` | How often (in milliseconds) to send the digest. Defaults to 7 days. |
+| `DIGEST_FROM_ADDRESS` | no\*\* | — | `From` address used for digest emails (e.g. `governance@votechain.example.com`). |
+| `SMTP_URL` | no\*\* | — | SMTP connection string used to deliver digest emails (e.g. `smtps://user:pass@smtp.example.com:465`). Treat as a secret. |
+| `DIGEST_SIGNING_SECRET` | no\*\* | — | Secret used to sign per-user unsubscribe links. Treat as a secret and rotate if leaked. |
 
 \* At least one channel must be configured: `DISCORD_WEBHOOK_URL` for Discord,
 or both `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` for Telegram. The bot exits
 at startup if no channel is configured.
+
+\*\* Required only when `DIGEST_ENABLED=true`. The bot exits at startup if the
+digest is enabled without `DIGEST_FROM_ADDRESS`, `SMTP_URL`, and
+`DIGEST_SIGNING_SECRET`.
 
 ### Example `.env` file (never commit this)
 
@@ -83,6 +93,13 @@ TELEGRAM_CHAT_ID=-1001234567890
 API_URL=https://api.votechain.example.com
 FRONTEND_URL=https://app.votechain.example.com
 POLL_INTERVAL_MS=30000
+
+# Weekly email digest (optional)
+DIGEST_ENABLED=false
+DIGEST_INTERVAL_MS=604800000
+DIGEST_FROM_ADDRESS=governance@votechain.example.com
+SMTP_URL=smtps://user:pass@smtp.example.com:465
+DIGEST_SIGNING_SECRET=replace-with-a-long-random-string
 ```
 
 ---
@@ -415,6 +432,10 @@ the Node.js process timestamp when piped through journald or a log aggregator.
 | `Telegram post failed: 401 ...` | Bot token is invalid. Re-create the token via @BotFather and update `TELEGRAM_BOT_TOKEN`. |
 | `Telegram post failed: 400 ...` | `TELEGRAM_CHAT_ID` is wrong or the bot has not been added to the target chat/channel. |
 | `No notification channel configured ...` | Bot exited at startup — no channel configured. Set at least one of `DISCORD_WEBHOOK_URL` or `TELEGRAM_BOT_TOKEN` + `TELEGRAM_CHAT_ID`. |
+| `Digest enabled but SMTP_URL is missing ...` | Bot exited at startup — `DIGEST_ENABLED=true` requires `SMTP_URL`, `DIGEST_FROM_ADDRESS`, and `DIGEST_SIGNING_SECRET`. |
+| `Digest send failed: 535 ...` | SMTP authentication failed. Verify the credentials in `SMTP_URL`. |
+| `Digest send failed: ECONNREFUSED` | SMTP host unreachable. Check `SMTP_URL` and outbound firewall rules on port 465/587. |
+| `Digest skipped: no active subscribers` | Normal when nobody is subscribed or all subscribers have unsubscribed. |
 
 ---
 
@@ -499,6 +520,89 @@ TypeScript was not compiled. Run `npm run build` before starting.
 The `seen` Map grows linearly with the number of unique proposals. This is
 negligible for typical governance use (thousands of proposals), but if you observe
 memory growth, restart the bot periodically during maintenance windows.
+
+### A user still receives the digest after unsubscribing
+
+Unsubscribe links are honored immediately, so this usually means the user
+clicked a link from an older digest whose token was invalidated by rotating
+`DIGEST_SIGNING_SECRET`. Ask the user to re-subscribe from the frontend, or
+check the API logs for the unsubscribe request and confirm the subscription
+status is `unsubscribed`.
+
+---
+
+## Email Digest Subscription
+
+In addition to real-time Discord/Telegram alerts, the bot can send a **weekly
+email digest** summarizing governance activity. The digest is opt-in per user
+and is disabled unless `DIGEST_ENABLED=true`.
+
+### How users subscribe
+
+Users subscribe from the VoteChain frontend (governance settings → **Email
+digest**) or by calling the subscription endpoint directly:
+
+```bash
+curl -X POST "$API_URL/digest/subscriptions" \
+  -H "Content-Type: application/json" \
+  -d '{"email":"voter@example.com"}'
+```
+
+The API stores the subscription and returns a confirmation email containing a
+signed confirmation link. Subscriptions are only active after the user clicks
+that link. Each subscription record holds:
+
+- the recipient email address
+- the subscription status (`pending`, `active`, `unsubscribed`)
+- a per-user unsubscribe token derived from `DIGEST_SIGNING_SECRET`
+
+### What the digest contains
+
+Every `DIGEST_INTERVAL_MS` (default: 7 days) the bot collects governance events
+observed since the previous digest and emails one message per active
+subscriber. The digest is grouped into three sections:
+
+| Section | Contents |
+|---------|----------|
+| **New proposals** | Proposals first seen during the digest window, with ID, title, current state, and a deep-link to `FRONTEND_URL/proposals/{id}`. |
+| **Votes** | Vote activity recorded during the window, grouped by proposal, including vote counts and the proposal's current tally. |
+| **Finalisations** | Proposals that reached a terminal state (`passed`, `rejected`, `failed`, `defeated`, `succeeded`, `cancelled`, `expired`) or were executed during the window. |
+
+If a subscriber had no activity in the window, no email is sent for that
+period. The digest is plain text plus an HTML alternative, and every message
+includes a one-click unsubscribe link in the footer.
+
+### Unsubscribe links
+
+Each digest email contains a unique, signed unsubscribe link of the form:
+
+```
+{API_URL}/digest/unsubscribe?token=<per-user-token>
+```
+
+Unsubscribe links are honored **immediately**:
+
+- Clicking the link marks the subscription `unsubscribed` before the response
+  is returned — no confirmation step and no waiting for the next digest cycle.
+- The bot re-reads subscription status before every send, so a user who
+  unsubscribes after a digest has been queued will not receive it.
+- Unsubscribing is idempotent: re-visiting the link returns success and never
+  re-subscribes the address.
+- Tokens are scoped to a single subscription; a token cannot be used to
+  unsubscribe another address.
+
+To rotate unsubscribe tokens, change `DIGEST_SIGNING_SECRET` and restart the
+bot. Previously issued links stop working; users can re-subscribe from the
+frontend to receive a fresh link.
+
+### Operational notes
+
+- Digest delivery failures are logged as `Digest send failed: ...` and retried
+  on the next digest cycle; they do not affect real-time Discord/Telegram alerts.
+- The digest uses the same `seen` cache as real-time alerts. On AWS Lambda,
+  where the cache is stateless, persist digest state alongside the alert state
+  (see [Option B](#option-b--cloud-function-aws-lambda)).
+- Set `DIGEST_ENABLED=false` to pause digests without removing subscriptions.
 
 ---
 

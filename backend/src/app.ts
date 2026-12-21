@@ -36,6 +36,7 @@ import apiKeysRoutes from "./routes/apiKeys";
 import adminAuditLogRoutes from "./routes/adminAuditLog";
 import adminTokenRoutes from "./routes/adminToken";
 import cspReportRoutes from "./routes/cspReport";
+import statusRoutes from "./routes/status";
 import {
   notFoundHandler,
   globalErrorHandler,
@@ -131,6 +132,9 @@ app.use(jsonBodyParser());
 // credentials.
 app.get("/metrics", metricsHandler);
 app.use("/", healthRoutes);
+// Public status page data (indexer lag, API health, recent incidents) — mounted
+// before auth/rate-limiting so it is reachable without credentials (#705).
+app.use("/", statusRoutes);
 
 // ── API key authentication & tiered rate limiting ──────────────────────────
 //

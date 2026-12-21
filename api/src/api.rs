@@ -10,11 +10,24 @@ use axum::{
 };
 use serde_json::json;
 use std::sync::{Arc, RwLock};
+use std::time::Instant;
 use utoipa::OpenApi as _;
 
 #[derive(Clone)]
 pub struct AppState {
     pub indexer: Arc<RwLock<Indexer>>,
+    /// Monotonic timestamp of when the API process started, used to compute uptime.
+    pub started_at: Arc<Instant>,
+}
+
+impl AppState {
+    /// Create a new `AppState` with the uptime clock initialised to now.
+    pub fn new(indexer: Arc<RwLock<Indexer>>) -> Self {
+        Self {
+            indexer,
+            started_at: Arc::new(Instant::now()),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -185,4 +198,50 @@ pub async fn ingest_event(
 )]
 pub async fn openapi_json() -> Json<utoipa::openapi::OpenApi> {
     Json(ApiDoc::openapi())
+}
+
+/// Public, unauthenticated status endpoint.
+///
+/// Returns live indexer lag, API uptime/health, and recent incidents with
+/// their updates. Intended to back the public status page.
+#[utoipa::path(
+    get,
+    path = "/status",
+    responses(
+        (status = 200, description = "Current system status")
+    )
+)]
+pub async fn get_status(State(state): State<AppState>) -> Json<serde_json::Value> {
+    let uptime_seconds = state.started_at.elapsed().as_secs();
+
+    let (indexer_lag, latest_ledger, indexed_ledger, incidents) = {
+        let indexer = state.indexer.read().unwrap();
+        let lag = indexer.indexer_lag();
+        let latest = indexer.latest_ledger();
+        let indexed = indexer.indexed_ledger();
+        let incidents = indexer.recent_incidents(20);
+        (lag, latest, indexed, incidents)
+    };
+
+    let health = if indexer_lag <= 5 {
+        "healthy"
+    } else if indexer_lag <= 50 {
+        "degraded"
+    } else {
+        "unhealthy"
+    };
+
+    Json(json!({
+        "status": health,
+        "api": {
+            "healthy": true,
+            "uptime_seconds": uptime_seconds,
+        },
+        "indexer": {
+            "lag": indexer_lag,
+            "latest_ledger": latest_ledger,
+            "indexed_ledger": indexed_ledger,
+        },
+        "incidents": incidents,
+    }))
 }

@@ -14,8 +14,44 @@
 
 import React from "react";
 import { useTranslation } from "react-i18next";
+import { useNavigate } from "react-router-dom";
 
-export default function ProposalList() {
+export interface ProposalListItem {
+  id: string;
+  title?: string;
+}
+
+export interface ProposalListProps {
+  proposals?: ProposalListItem[];
+}
+
+export default function ProposalList({ proposals = [] }: ProposalListProps) {
   const { t } = useTranslation();
-  return <div>{t("proposal.listTitle")}</div>;
+  const navigate = useNavigate();
+
+  const handleClone = (proposalId: string) => {
+    navigate(`/proposals/create?cloneFrom=${encodeURIComponent(proposalId)}`);
+  };
+
+  return (
+    <div>
+      <div>{t("proposal.listTitle")}</div>
+      {proposals.length > 0 && (
+        <ul>
+          {proposals.map((proposal) => (
+            <li key={proposal.id}>
+              <span>{proposal.title ?? proposal.id}</span>
+              <button
+                type="button"
+                onClick={() => handleClone(proposal.id)}
+                aria-label={t("proposal.cloneAction")}
+              >
+                {t("proposal.cloneAction")}
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
 }

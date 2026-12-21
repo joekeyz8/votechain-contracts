@@ -38,6 +38,7 @@ const GovernanceDashboard = React.lazy(() =>
 const Simulate = React.lazy(() => import('./pages/Simulate'));
 const CreateProposal = React.lazy(() => import('./pages/CreateProposal'));
 const Leaderboard = React.lazy(() => import('./pages/Leaderboard'));
+const Status = React.lazy(() => import('./pages/Status'));
 const NotFound = React.lazy(() => import('./pages/NotFound'));
 
 /** Updates the document title on route change (issue #16 — browser history / a11y). */
@@ -121,6 +122,26 @@ function AppRoutes() {
                 <ErrorBoundary section="Leaderboard">
                   <PageTitle title="Leaderboard" />
                   <Leaderboard />
+                </ErrorBoundary>
+              }
+            />
+            {/* Issue #700 — Create proposal (supports ?clone=<proposalId> to prefill a draft) */}
+            <Route
+              path="/proposals/new"
+              element={
+                <ErrorBoundary section="CreateProposal">
+                  <PageTitle title="Create Proposal" />
+                  <CreateProposal />
+                </ErrorBoundary>
+              }
+            />
+            {/* Issue #705 — Public status page (no auth required) */}
+            <Route
+              path="/status"
+              element={
+                <ErrorBoundary section="Status">
+                  <PageTitle title="System Status" />
+                  <Status />
                 </ErrorBoundary>
               }
             />

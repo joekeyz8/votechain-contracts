@@ -13,6 +13,7 @@ info:
     |-------|-----------|-------------|
     | Proposals | `/api/proposals` | Proposal list, detail, and cache invalidation |
     | Metrics   | `/api/metrics`   | Redis cache hit/miss counters |
+    | Status    | `/api/status`    | Public system health, indexer lag, and incidents |
 
     All endpoints return JSON. Error responses use the `ApiError` schema.
 
@@ -58,6 +59,8 @@ tags:
     description: Governance proposal endpoints
   - name: metrics
     description: Internal observability endpoints
+  - name: status
+    description: Public system status endpoints (no authentication required)
 
 paths:
   # ─────────────────────────────────────────────────────────────────
@@ -334,6 +337,69 @@ paths:
                 hits: 1024
                 misses: 32
                 hitRate: 0.97
+        '500':
+          description: Internal server error.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+
+  # ─────────────────────────────────────────────────────────────────
+  # Public status endpoint (Node.js backend, /api/status)
+  # ─────────────────────────────────────────────────────────────────
+
+  /api/status:
+    get:
+      operationId: getPublicStatus
+      summary: Get public system status
+      description: |
+        Returns a public, unauthenticated snapshot of VoteChain system health:
+        indexer lag, API uptime/health, and recent incidents with their updates.
+
+        **Authentication:** None required. This endpoint is intended to back the
+        public status page and is safe to poll from the frontend.
+
+        **Caching:** Responses are computed from live metrics and should be
+        considered near-real-time; clients should poll at a modest interval
+        (e.g. every 30 seconds).
+      tags: [status]
+      security: []
+      responses:
+        '200':
+          description: Current system status snapshot.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SystemStatus'
+              example:
+                status: degraded
+                updated_at: 1700000300
+                api:
+                  status: operational
+                  uptime_seconds: 864000
+                  uptime_percent_24h: 99.95
+                  last_checked_at: 1700000295
+                indexer:
+                  status: degraded
+                  latest_ledger: 51234567
+                  chain_latest_ledger: 51234620
+                  lag_ledgers: 53
+                  lag_seconds: 265
+                  last_indexed_at: 1700000270
+                incidents:
+                  - id: "inc-2024-001"
+                    title: "Indexer lag after Stellar network upgrade"
+                    status: monitoring
+                    impact: minor
+                    started_at: 1700000000
+                    resolved_at: null
+                    updates:
+                      - at: 1700000000
+                        status: investigating
+                        message: "Indexer is falling behind the chain head; investigating."
+                      - at: 1700000180
+                        status: monitoring
+                        message: "Indexer caught up to within 60 ledgers; monitoring."
         '500':
           description: Internal server error.
           content:
@@ -619,6 +685,140 @@ components:
             `0` when no requests have been served.
           example: 0.97
       required: [hits, misses, hitRate]
+
+    SystemStatus:
+      type: object
+      description: Public snapshot of VoteChain system health.
+      properties:
+        status:
+          $ref: '#/components/schemas/OverallStatus'
+        updated_at:
+          type: integer
+          description: Unix timestamp when this snapshot was generated.
+          example: 1700000300
+        api:
+          $ref: '#/components/schemas/ApiHealth'
+        indexer:
+          $ref: '#/components/schemas/IndexerHealth'
+        incidents:
+          type: array
+          description: Recent incidents, most recent first.
+          items:
+            $ref: '#/components/schemas/Incident'
+      required: [status, updated_at, api, indexer, incidents]
+
+    OverallStatus:
+      type: string
+      description: Aggregate system status derived from component health.
+      enum: [operational, degraded, partial_outage, major_outage]
+
+    ApiHealth:
+      type: object
+      description: Health and uptime of the VoteChain API.
+      properties:
+        status:
+          $ref: '#/components/schemas/OverallStatus'
+        uptime_seconds:
+          type: integer
+          description: Seconds since the API process started.
+          example: 864000
+        uptime_percent_24h:
+          type: number
+          format: float
+          minimum: 0
+          maximum: 100
+          description: Rolling 24-hour uptime percentage.
+          example: 99.95
+        last_checked_at:
+          type: integer
+          description: Unix timestamp of the most recent health check.
+          example: 1700000295
+      required: [status, uptime_seconds, uptime_percent_24h, last_checked_at]
+
+    IndexerHealth:
+      type: object
+      description: Indexer progress and lag relative to the Stellar chain head.
+      properties:
+        status:
+          $ref: '#/components/schemas/OverallStatus'
+        latest_ledger:
+          type: integer
+          description: Most recent ledger processed by the indexer.
+          example: 51234567
+        chain_latest_ledger:
+          type: integer
+          description: Most recent ledger observed on the Stellar network.
+          example: 51234620
+        lag_ledgers:
+          type: integer
+          description: Difference between chain head and indexer position, in ledgers.
+          example: 53
+        lag_seconds:
+          type: integer
+          description: Estimated lag expressed in seconds.
+          example: 265
+        last_indexed_at:
+          type: integer
+          description: Unix timestamp of the last successfully indexed event.
+          example: 1700000270
+      required: [status, latest_ledger, chain_latest_ledger, lag_ledgers, lag_seconds, last_indexed_at]
+
+    Incident:
+      type: object
+      description: A recorded incident affecting system health.
+      properties:
+        id:
+          type: string
+          description: Stable incident identifier.
+          example: "inc-2024-001"
+        title:
+          type: string
+          description: Short human-readable incident title.
+          example: "Indexer lag after Stellar network upgrade"
+        status:
+          type: string
+          description: Current lifecycle status of the incident.
+          enum: [investigating, identified, monitoring, resolved]
+          example: monitoring
+        impact:
+          type: string
+          description: Severity of user-facing impact.
+          enum: [none, minor, major, critical]
+          example: minor
+        started_at:
+          type: integer
+          description: Unix timestamp when the incident began.
+          example: 1700000000
+        resolved_at:
+          type: integer
+          nullable: true
+          description: Unix timestamp when the incident was resolved, or `null` if ongoing.
+          example: null
+        updates:
+          type: array
+          description: Chronological list of incident updates, oldest first.
+          items:
+            $ref: '#/components/schemas/IncidentUpdate'
+      required: [id, title, status, impact, started_at, updates]
+
+    IncidentUpdate:
+      type: object
+      description: A single status update posted to an incident.
+      properties:
+        at:
+          type: integer
+          description: Unix timestamp when the update was posted.
+          example: 1700000180
+        status:
+          type: string
+          description: Incident status at the time of this update.
+          enum: [investigating, identified, monitoring, resolved]
+          example: monitoring
+        message:
+          type: string
+          description: Human-readable update message.
+          example: "Indexer caught up to within 60 ledgers; monitoring."
+      required: [at, status, message]
 
     ApiError:
       type: object

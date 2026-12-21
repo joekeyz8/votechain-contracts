@@ -13,7 +13,7 @@
 // limitations under the License.
 
 import { useEffect, useState } from "react";
-import { useParams } from "react-router-dom";
+import { Link, useParams } from "react-router-dom";
 import { useTranslation } from "react-i18next";
 import QuorumProgressBar from "../components/QuorumProgressBar";
 import { useProposals } from "../context/ProposalContext";
@@ -85,7 +85,19 @@ export default function ProposalDetail() {
       <div>{t("proposal.title")}</div>
       <ProposalDescription description={proposal?.description} />
       {proposal && (
-        <QuorumProgressBar totalVotes={proposal.totalWeight} quorum={proposal.quorum} />
+        <QuorumProgressBar
+          totalVotes={proposal.totalWeight}
+          quorum={proposal.quorum}
+          endTime={proposal.endTime}
+        />
+      )}
+      {proposal && (
+        <Link
+          to={`/proposals/new?cloneFrom=${encodeURIComponent(String(proposal.id))}`}
+          className="clone-proposal-action"
+        >
+          Clone proposal
+        </Link>
       )}
       <a href={`/api/proposals/${id}/votes.csv`} download>
         Export Votes as CSV

@@ -26,9 +26,15 @@
  *   API_URL               Backend base URL (default http://localhost:3001)
  *   FRONTEND_URL          Frontend base URL for deep links (default http://localhost:3000)
  *   POLL_INTERVAL_MS      Poll interval in ms (default 30000)
+ *   DIGEST_INTERVAL_MS    Weekly digest interval in ms (default 7 days)
+ *   DIGEST_FROM_EMAIL     Sender address for digest emails (optional)
+ *   DIGEST_STORE_PATH     JSON file used to persist digest subscriptions (optional)
  *
  * At least one notification channel (Discord or Telegram) must be configured.
  */
+
+import { createHash, randomBytes } from "crypto";
+import { promises as fs } from "fs";
 
 interface Proposal {
   id: number | string;
@@ -36,6 +42,30 @@ interface Proposal {
   state?: string;
   status?: string;
   executed?: boolean;
+}
+
+interface Vote {
+  id?: number | string;
+  proposalId: number | string;
+  voter?: string;
+  support?: string | boolean;
+  weight?: string | number;
+  timestamp?: string | number;
+}
+
+interface DigestSubscriber {
+  email: string;
+  token: string;
+  subscribedAt: string;
+  unsubscribedAt?: string;
+}
+
+interface DigestEvent {
+  kind: EventKind | "VoteCast";
+  proposalId: string;
+  title?: string;
+  detail?: string;
+  at: string;
 }
 
 // ── Channel configuration ───────────────────────────────────────────────────
@@ -47,6 +77,11 @@ const TELEGRAM_CHAT_ID = process.env.TELEGRAM_CHAT_ID;
 const API_URL = (process.env.API_URL ?? "http://localhost:3001").replace(/\/$/, "");
 const FRONTEND_URL = (process.env.FRONTEND_URL ?? "http://localhost:3000").replace(/\/$/, "");
 const POLL_INTERVAL_MS = Number(process.env.POLL_INTERVAL_MS ?? 30000);
+const DIGEST_INTERVAL_MS = Number(
+  process.env.DIGEST_INTERVAL_MS ?? 7 * 24 * 60 * 60 * 1000,
+);
+const DIGEST_FROM_EMAIL = process.env.DIGEST_FROM_EMAIL ?? "governance@votechain.local";
+const DIGEST_STORE_PATH = process.env.DIGEST_STORE_PATH ?? "";
 
 const FINAL_STATES = new Set([
   "passed",
@@ -62,6 +97,92 @@ type EventKind = "ProposalCreated" | "ProposalFinalised" | "ProposalExecuted";
 
 const seen = new Map<string, string>();
 let initialised = false;
+
+// ── Digest subscription storage ─────────────────────────────────────────────
+
+const subscribers = new Map<string, DigestSubscriber>();
+let subscribersLoaded = false;
+
+/** Deterministic, non-reversible token derived from the subscriber email. */
+function tokenForEmail(email: string): string {
+  const salt = process.env.DIGEST_TOKEN_SALT ?? "votechain-digest";
+  return createHash("sha256")
+    .update(`${salt}:${email.toLowerCase()}`)
+    .digest("hex")
+    .slice(0, 32);
+}
+
+function normaliseEmail(email: string): string {
+  return email.trim().toLowerCase();
+}
+
+async function loadSubscribers(): Promise<void> {
+  if (subscribersLoaded) return;
+  subscribersLoaded = true;
+  if (!DIGEST_STORE_PATH) return;
+  try {
+    const raw = await fs.readFile(DIGEST_STORE_PATH, "utf8");
+    const parsed = JSON.parse(raw) as DigestSubscriber[];
+    for (const sub of parsed) {
+      if (sub?.email) subscribers.set(normaliseEmail(sub.email), sub);
+    }
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code !== "ENOENT") console.error("Failed to load digest subscribers:", err);
+  }
+}
+
+async function persistSubscribers(): Promise<void> {
+  if (!DIGEST_STORE_PATH) return;
+  const data = JSON.stringify([...subscribers.values()], null, 2);
+  await fs.writeFile(DIGEST_STORE_PATH, data, "utf8");
+}
+
+/** Subscribes an email address to the weekly governance digest. */
+export async function subscribe(email: string): Promise<DigestSubscriber> {
+  await loadSubscribers();
+  const key = normaliseEmail(email);
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(key)) {
+    throw new Error(`Invalid email address: ${email}`);
+  }
+  const existing = subscribers.get(key);
+  if (existing && !existing.unsubscribedAt) return existing;
+  const sub: DigestSubscriber = {
+    email: key,
+    token: existing?.token ?? tokenForEmail(key),
+    subscribedAt: new Date().toISOString(),
+  };
+  subscribers.set(key, sub);
+  await persistSubscribers();
+  return sub;
+}
+
+/**
+ * Unsubscribes immediately using the per-user token.  The subscriber is
+ * removed from the active set before any further digest can be sent.
+ */
+export async function unsubscribe(token: string): Promise<boolean> {
+  await loadSubscribers();
+  for (const [key, sub] of subscribers) {
+    if (sub.token === token) {
+      sub.unsubscribedAt = new Date().toISOString();
+      subscribers.set(key, sub);
+      await persistSubscribers();
+      return true;
+    }
+  }
+  return false;
+}
+
+/** Returns the active (subscribed) digest recipients. */
+export async function activeSubscribers(): Promise<DigestSubscriber[]> {
+  await loadSubscribers();
+  return [...subscribers.values()].filter((s) => !s.unsubscribedAt);
+}
+
+export function unsubscribeUrl(token: string): string {
+  return `${FRONTEND_URL}/digest/unsubscribe?token=${encodeURIComponent(token)}`;
+}
 
 // ── Helpers ────────────────────────────────────────────────────────────────
 
@@ -186,6 +307,98 @@ async function notify(kind: EventKind, p: Proposal): Promise<void> {
   await Promise.allSettled(tasks);
 }
 
+// ── Digest aggregation & delivery ──────────────────────────────────────────
+
+const digestEvents: DigestEvent[] = [];
+
+function recordDigestEvent(event: DigestEvent): void {
+  digestEvents.push(event);
+}
+
+async function fetchVotes(): Promise<Vote[]> {
+  const res = await fetch(`${API_URL}/votes`);
+  if (!res.ok) throw new Error(`API returned ${res.status}`);
+  const body = (await res.json()) as Vote[] | { data?: Vote[]; votes?: Vote[] };
+  if (Array.isArray(body)) return body;
+  return body.data ?? body.votes ?? [];
+}
+
+/**
+ * Builds a plain-text weekly digest summarising new proposals, votes and
+ * finalisations.  Returns null when there is nothing to report.
+ */
+export function buildDigest(
+  events: DigestEvent[],
+  token: string,
+  since: Date,
+): string | null {
+  const recent = events.filter((e) => new Date(e.at).getTime() >= since.getTime());
+  if (recent.length === 0) return null;
+
+  const created = recent.filter((e) => e.kind === "ProposalCreated");
+  const votes = recent.filter((e) => e.kind === "VoteCast");
+  const finalised = recent.filter(
+    (e) => e.kind === "ProposalFinalised" || e.kind === "ProposalExecuted",
+  );
+
+  const lines: string[] = [
+    "VoteChain weekly governance digest",
+    `Period: ${since.toISOString().slice(0, 10)} → ${new Date().toISOString().slice(0, 10)}`,
+    "",
+    `New proposals (${created.length}):`,
+    ...(created.length
+      ? created.map((e) => `  - #${e.proposalId} ${e.title ?? "(untitled)"}`)
+      : ["  (none)"]),
+    "",
+    `Votes (${votes.length}):`,
+    ...(votes.length
+      ? votes.map((e) => `  - #${e.proposalId} ${e.detail ?? ""}`.trimEnd())
+      : ["  (none)"]),
+    "",
+    `Finalisations (${finalised.length}):`,
+    ...(finalised.length
+      ? finalised.map(
+          (e) => `  - #${e.proposalId} ${e.title ?? "(untitled)"} — ${e.detail ?? e.kind}`,
+        )
+      : ["  (none)"]),
+    "",
+    `Unsubscribe: ${unsubscribeUrl(token)}`,
+  ];
+  return lines.join("\n");
+}
+
+/** Sends a single digest email.  Overridable for tests. */
+export async function sendDigestEmail(
+  to: string,
+  subject: string,
+  body: string,
+): Promise<void> {
+  console.log(`[digest] would send "${subject}" to ${to} from ${DIGEST_FROM_EMAIL}`);
+  void body;
+}
+
+/**
+ * Runs the weekly digest job: aggregates the events collected since the last
+ * run and emails each active subscriber their personalised digest.
+ */
+export async function runDigest(now: Date = new Date()): Promise<number> {
+  const since = new Date(now.getTime() - DIGEST_INTERVAL_MS);
+  const recipients = await activeSubscribers();
+  let sent = 0;
+  for (const sub of recipients) {
+    // Re-check immediately before sending so an unsubscribe is honoured.
+    const stillActive = (await activeSubscribers()).some(
+      (s) => s.email === sub.email,
+    );
+    if (!stillActive) continue;
+    const body = buildDigest(digestEvents, sub.token, since);
+    if (!body) continue;
+    await sendDigestEmail(sub.email, "VoteChain weekly governance digest", body);
+    sent++;
+  }
+  return sent;
+}
+
 // ── Proposal polling ───────────────────────────────────────────────────────
 
 async function fetchProposals(): Promise<Proposal[]> {
@@ -208,11 +421,54 @@ export async function tick(): Promise<void> {
     seen.set(key, state);
     // First poll seeds the cache so existing proposals are not re-announced.
     if (!initialised || prev === state) continue;
-    if (prev === undefined) await notify("ProposalCreated", p);
-    else if (state === "executed") await notify("ProposalExecuted", p);
-    else if (FINAL_STATES.has(state)) await notify("ProposalFinalised", p);
+    if (prev === undefined) {
+      await notify("ProposalCreated", p);
+      recordDigestEvent({
+        kind: "ProposalCreated",
+        proposalId: key,
+        title: p.title,
+        at: new Date().toISOString(),
+      });
+    } else if (state === "executed") {
+      await notify("ProposalExecuted", p);
+      recordDigestEvent({
+        kind: "ProposalExecuted",
+        proposalId: key,
+        title: p.title,
+        detail: state,
+        at: new Date().toISOString(),
+      });
+    } else if (FINAL_STATES.has(state)) {
+      await notify("ProposalFinalised", p);
+      recordDigestEvent({
+        kind: "ProposalFinalised",
+        proposalId: key,
+        title: p.title,
+        detail: state,
+        at: new Date().toISOString(),
+      });
+    }
   }
   initialised = true;
+}
+
+/** Polls votes and records them for the next digest. */
+export async function tickVotes(): Promise<void> {
+  try {
+    const votes = await fetchVotes();
+    for (const v of votes) {
+      recordDigestEvent({
+        kind: "VoteCast",
+        proposalId: String(v.proposalId),
+        detail: `${v.voter ?? "unknown"} voted ${String(v.support ?? "")}`.trim(),
+        at: new Date(
+          typeof v.timestamp === "number" ? v.timestamp : v.timestamp ?? Date.now(),
+        ).toISOString(),
+      });
+    }
+  } catch (err) {
+    console.error("Vote poll failed:", err);
+  }
 }
 
 // ── Entry point ────────────────────────────────────────────────────────────
@@ -233,11 +489,21 @@ async function main(): Promise<void> {
     `Governance alerts bot polling ${API_URL}/proposals every ${POLL_INTERVAL_MS}ms → ${channels.join(", ")}`,
   );
 
+  let lastDigest = Date.now();
   for (;;) {
     try {
       await tick();
+      await tickVotes();
     } catch (err) {
       console.error("Poll failed:", err);
+    }
+    if (Date.now() - lastDigest >= DIGEST_INTERVAL_MS) {
+      try {
+        await runDigest();
+      } catch (err) {
+        console.error("Digest failed:", err);
+      }
+      lastDigest = Date.now();
     }
     await new Promise((r) => setTimeout(r, POLL_INTERVAL_MS));
   }

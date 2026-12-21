@@ -20,15 +20,83 @@
  * newly created proposal.  On cancel they are sent back to the proposals list.
  */
 
-import { useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useEffect, useState } from 'react';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { CreateProposalForm } from '../components/CreateProposalForm';
+
+/**
+ * Parameter fields that may be carried over when cloning a proposal.
+ * State fields (votes, timestamps, status/state) are intentionally excluded.
+ */
+export interface ProposalDraft {
+  title: string;
+  description: string;
+  quorum: number;
+  duration: number;
+}
+
+interface SourceProposal {
+  id: string;
+  title?: string;
+  description?: string;
+  quorum?: number;
+  duration?: number;
+}
+
+/** Derive an editable draft containing only parameter fields from a source proposal. */
+export function deriveDraftFromProposal(source: SourceProposal): ProposalDraft {
+  return {
+    title: source.title ?? '',
+    description: source.description ?? '',
+    quorum: typeof source.quorum === 'number' ? source.quorum : 0,
+    duration: typeof source.duration === 'number' ? source.duration : 0,
+  };
+}
 
 export default function CreateProposal() {
   const navigate = useNavigate();
   const { t } = useTranslation();
+  const [searchParams] = useSearchParams();
   const [successId, setSuccessId] = useState<string | null>(null);
+  const [initialDraft, setInitialDraft] = useState<ProposalDraft | undefined>(undefined);
+  const [cloneError, setCloneError] = useState<string | null>(null);
+
+  const cloneFrom = searchParams.get('cloneFrom');
+
+  useEffect(() => {
+    if (!cloneFrom) {
+      setInitialDraft(undefined);
+      setCloneError(null);
+      return;
+    }
+
+    let cancelled = false;
+
+    async function loadSource() {
+      try {
+        const response = await fetch(`/api/proposals/${encodeURIComponent(cloneFrom as string)}`);
+        if (!response.ok) {
+          throw new Error(`Failed to load proposal ${cloneFrom}`);
+        }
+        const source = (await response.json()) as SourceProposal;
+        if (!cancelled) {
+          setInitialDraft(deriveDraftFromProposal(source));
+          setCloneError(null);
+        }
+      } catch {
+        if (!cancelled) {
+          setInitialDraft(undefined);
+          setCloneError(t('createProposal.cloneError'));
+        }
+      }
+    }
+
+    loadSource();
+    return () => {
+      cancelled = true;
+    };
+  }, [cloneFrom, t]);
 
   function handleSuccess(proposalId: string) {
     setSuccessId(proposalId);
@@ -57,7 +125,16 @@ export default function CreateProposal() {
 
   return (
     <main style={pageStyles.main}>
-      <CreateProposalForm onSuccess={handleSuccess} onCancel={handleCancel} />
+      {cloneError && (
+        <p style={pageStyles.errorMsg} role="alert">
+          {cloneError}
+        </p>
+      )}
+      <CreateProposalForm
+        onSuccess={handleSuccess}
+        onCancel={handleCancel}
+        initialDraft={initialDraft}
+      />
     </main>
   );
 }
@@ -73,5 +150,11 @@ const pageStyles: Record<string, React.CSSProperties> = {
     fontSize: 16,
     textAlign: 'center',
     marginTop: 48,
+  },
+  errorMsg: {
+    color: '#ef5350',
+    fontSize: 14,
+    textAlign: 'center',
+    marginBottom: 16,
   },
 };
