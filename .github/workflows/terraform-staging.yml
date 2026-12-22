@@ -4,6 +4,8 @@ name: Terraform – Staging
 # - Pull requests: run `terraform plan` and post the diff as a PR comment.
 # - Push to main (or manual dispatch): run `terraform apply` — gated on a
 #   manual approval via the GitHub Actions environment "staging-infra". (#267)
+# - Scheduled (daily): run drift detection — compares planned vs applied state
+#   and alerts operators when drift is found. (#582)
 on:
   pull_request:
     paths:
@@ -13,6 +15,9 @@ on:
     branches: [main]
     paths:
       - 'infra/terraform/staging/**'
+  schedule:
+    # Daily at 06:00 UTC — drift detection (#582)
+    - cron: '0 6 * * *'
   workflow_dispatch:
 
 concurrency:
@@ -165,3 +170,167 @@ jobs:
           echo "| Status | ${{ job.status }} |" >> "$GITHUB_STEP_SUMMARY"
           echo "| Commit | \`${{ github.sha }}\` |" >> "$GITHUB_STEP_SUMMARY"
           echo "| Run | [View logs](https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}) |" >> "$GITHUB_STEP_SUMMARY"
+
+  # ── Drift detection (scheduled — read-only, never applies) ──────────────
+  drift-detection:
+    name: terraform drift detection
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269ef065 # v3.1.2
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@e3dd6a429d7300a6a4c196c26e071d42e0343502 # v4.0.2
+        with:
+          aws-access-key-id:     ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region:            us-east-1
+
+      - name: terraform init
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: terraform init -input=false
+
+      - name: terraform validate
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: terraform validate
+
+      - name: terraform plan (drift check)
+        id: drift
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: |
+          set +e
+          terraform plan -input=false -no-color -detailed-exitcode -lock=false -out=driftplan 2>&1 | tee drift-output.txt
+          code=${PIPESTATUS[0]}
+          set -e
+          echo "exitcode=${code}" >> "$GITHUB_OUTPUT"
+          case "$code" in
+            0) echo "drift=false" >> "$GITHUB_OUTPUT" ;;
+            2) echo "drift=true"  >> "$GITHUB_OUTPUT" ;;
+            *) echo "drift=error" >> "$GITHUB_OUTPUT" ;;
+          esac
+          exit 0
+
+      - name: Write drift summary
+        if: always()
+        run: |
+          code='${{ steps.drift.outputs.exitcode }}'
+          case "$code" in
+            0) status="✅ No drift detected — state matches code" ;;
+            2) status="⚠️ Drift detected — planned changes differ from applied state" ;;
+            *) status="❌ Drift check failed (terraform plan error, exit code ${code})" ;;
+          esac
+          {
+            echo "## 🔍 Terraform Staging Drift Detection"
+            echo ""
+            echo "**Status:** ${status}"
+            echo ""
+            echo "| Field | Value |"
+            echo "|---|---|"
+            echo "| Exit code | \`${code}\` |"
+            echo "| Commit | \`${{ github.sha }}\` |"
+            echo "| Run | [View logs](https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}) |"
+            echo ""
+            echo "<details><summary>Show plan output</summary>"
+            echo ""
+            echo '```hcl'
+            tail -c 50000 '${{ env.TF_WORKING_DIR }}/drift-output.txt' || true
+            echo '```'
+            echo ""
+            echo "</details>"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Alert operators (Slack)
+        if: steps.drift.outputs.drift != 'false'
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          DRIFT_STATE: ${{ steps.drift.outputs.drift }}
+          EXIT_CODE: ${{ steps.drift.outputs.exitcode }}
+        run: |
+          if [ -z "$SLACK_WEBHOOK_URL" ]; then
+            echo "::warning::SLACK_WEBHOOK_URL secret is not configured; skipping Slack alert."
+            exit 0
+          fi
+          if [ "$DRIFT_STATE" = "true" ]; then
+            headline="⚠️ Terraform staging drift detected"
+          else
+            headline="❌ Terraform staging drift check failed (exit ${EXIT_CODE})"
+          fi
+          payload=$(jq -n \
+            --arg text "${headline} — <https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}|view run> (commit \`${{ github.sha }}\`)" \
+            '{text: $text}')
+          curl -fsS -X POST -H 'Content-Type: application/json' -d "$payload" "$SLACK_WEBHOOK_URL"
+
+      - name: Open or update drift issue
+        if: steps.drift.outputs.drift != 'false'
+        uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea
+        with:
+          script: |
+            const fs = require('fs');
+            const driftState = '${{ steps.drift.outputs.drift }}';
+            const exitCode = '${{ steps.drift.outputs.exitcode }}';
+            const marker = '<!-- terraform-staging-drift -->';
+            const title = 'Terraform staging drift detected';
+            const planOutput = fs.readFileSync('${{ env.TF_WORKING_DIR }}/drift-output.txt', 'utf8');
+            const truncated = planOutput.length > 50000
+              ? planOutput.slice(0, 50000) + '\n\n[... output truncated ...]'
+              : planOutput;
+
+            const body = [
+              marker,
+              `### ${driftState === 'true' ? '⚠️ Drift detected' : '❌ Drift check failed'}`,
+              '',
+              `Scheduled drift detection found that the applied staging state differs from the code in \`main\`.`,
+              '',
+              `- **Exit code:** \`${exitCode}\``,
+              `- **Commit:** \`${{ github.sha }}\``,
+              `- **Run:** https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}`,
+              '',
+              '<details><summary>Show plan output</summary>',
+              '',
+              '```hcl',
+              truncated,
+              '```',
+              '',
+              '</details>',
+              '',
+              '> This job is read-only and never applies changes. Reconcile by running the staging apply workflow after review.',
+            ].join('\n');
+
+            const { data: issues } = await github.rest.issues.listForRepo({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              state: 'open',
+              labels: 'infra,drift',
+            });
+            const existing = issues.find(i => i.body && i.body.includes(marker));
+
+            if (existing) {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: existing.number,
+                body,
+              });
+            } else {
+              await github.rest.issues.create({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                title,
+                body,
+                labels: ['infra', 'drift'],
+              });
+            }
+
+      - name: Fail on drift or error
+        if: steps.drift.outputs.drift != 'false'
+        run: |
+          echo "::error::Terraform staging drift detection reported drift (exit code ${{ steps.drift.outputs.exitcode }})."
+          exit 1

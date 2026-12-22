@@ -42,6 +42,16 @@ jobs:
       - name: Verify docs/errors.md documents every ContractError variant
         run: bash scripts/check-errors-doc.sh
 
+  config-parity:
+    name: Staging/Mainnet Config Parity
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Verify staging mirrors mainnet config structure
+        # Fails if config/staging.toml and config/mainnet.toml diverge in keys
+        # without a documented exception note.
+        run: bash scripts/check-config-parity.sh
+
   secret-scan:
     name: Secret Scanning (gitleaks)
     runs-on: ubuntu-latest

@@ -12,6 +12,7 @@ Thank you for contributing! VoteChain is an open-source governance protocol buil
 - [Branch Protection Rules](#branch-protection-rules)
 - [Branching Strategy](#branching-strategy)
 - [Commit Messages](#commit-messages)
+- [Release Versioning and Tag Policy](#release-versioning-and-tag-policy)
 - [Development Workflow](#development-workflow)
 - [Architecture Decision Records](#architecture-decision-records)
 - [Pull Request Process](#pull-request-process)
@@ -322,6 +323,78 @@ release — just write conventional commits and push a version tag.  The
 only manual entry required is updating the `[Unreleased]` section for
 user-visible changes while a feature is in development (as noted in the
 PR checklist).
+
+---
+
+## Release Versioning and Tag Policy
+
+VoteChain follows [Semantic Versioning 2.0.0](https://semver.org/) for all
+release tags. Release tags are created from `main` after the release PR has
+been merged and must be pushed in the form `vMAJOR.MINOR.PATCH` (for example
+`v1.4.0`).
+
+### Tag format
+
+Every release tag must match the following regular expression:
+
+```text
+^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$
+```
+
+This means:
+
+- The tag is prefixed with a lower-case `v`.
+- `MAJOR`, `MINOR`, and `PATCH` are non-negative integers with no leading
+  zeros (except `0` itself).
+- Pre-release suffixes (`-rc.1`) and build metadata (`+build.5`) are not
+  accepted by the release workflows.
+
+The `tag.yml` and `release.yml` workflows validate every pushed tag against
+this pattern. **Malformed tags are rejected** — the workflow fails with a
+clear error naming the offending tag and the expected format, and no release
+artifacts or CHANGELOG PR are produced. If you push a malformed tag by
+mistake, delete it (`git push origin :refs/tags/<tag>`) and push a corrected
+one.
+
+### Bump policy
+
+The version increment is derived from the CHANGELOG categories produced by
+the conventional commits since the previous tag:
+
+| CHANGELOG category | Commit types | Version bump |
+| ------------------ | ------------ | ------------ |
+| **⚠️ Breaking Changes** | any commit with `!` or a `BREAKING CHANGE:` footer | **MAJOR** (`x.0.0`) |
+| **Added** | `feat` | **MINOR** (`x.y.0`) |
+| **Changed** | `refactor`, `perf`, `chore`, `docs` | **PATCH** (`x.y.z`) |
+| **Removed** | `feat!` / `refactor!` removals (also breaking) | **MAJOR** (`x.0.0`) |
+| **Fixed** | `fix` | **PATCH** (`x.y.z`) |
+| **Security** | `security` | **PATCH** (`x.y.z`) |
+
+Rules of thumb:
+
+- If any commit since the last tag is a breaking change, the next release is
+  a **MAJOR** bump regardless of the other categories.
+- Otherwise, if there is at least one `feat` commit, the next release is a
+  **MINOR** bump.
+- Otherwise (only `fix`, `security`, `refactor`, `perf`, `chore`, or `docs`
+  commits), the next release is a **PATCH** bump.
+- While the project is at `0.y.z`, breaking changes bump the **MINOR**
+  component and everything else bumps **PATCH**, per SemVer §4.
+
+### Creating a release
+
+1. Confirm the `[Unreleased]` section of `CHANGELOG.md` reflects the intended
+   categories and that the bump matches the table above.
+2. Create and push an annotated tag from `main`:
+
+   ```bash
+   git checkout main && git pull
+   git tag -a v1.4.0 -m "Release v1.4.0"
+   git push origin v1.4.0
+   ```
+
+3. Watch the `tag.yml` / `release.yml` / `changelog.yml` runs. A tag that does
+   not match the semver regex fails immediately with a clear error.
 
 ---
 

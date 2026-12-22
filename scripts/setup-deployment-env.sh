@@ -14,17 +14,38 @@
 # limitations under the License.
 
 # Setup script for CD pipeline deployment environment
-# This script helps configure GitHub secrets and deployment credentials
-# Usage: ./scripts/setup-deployment-env.sh
+#
+# Secrets are NEVER written to disk in plaintext and are NEVER echoed to the
+# terminal. Staging secrets are stored in a secrets manager and read at
+# runtime by the deployment workflow:
+#
+#   SECRETS_BACKEND=github  (default) -> GitHub Actions secrets via `gh secret set`
+#   SECRETS_BACKEND=aws               -> AWS Secrets Manager
+#                                        (secret id: $AWS_SECRET_ID, default
+#                                         "votechain/staging/deploy")
+#
+# Usage:
+#   ./scripts/setup-deployment-env.sh                 # interactive setup
+#   ./scripts/setup-deployment-env.sh rotate-secrets  # rotate staging secrets
+#   ./scripts/setup-deployment-env.sh show-secret-id  # print secret location only
+#
+# Rotation path (scriptable, see docs/SECRETS_ROTATION.md):
+#   1. Generate a new keypair (stellar keys generate ...).
+#   2. Run `./scripts/setup-deployment-env.sh rotate-secrets` (or
+#      `SECRETS_BACKEND=aws ./scripts/setup-deployment-env.sh rotate-secrets`).
+#   3. The new secret is pushed straight into the secrets manager from memory;
+#      the old key is revoked on-chain / removed from the manager afterwards.
+#   4. Re-run the deploy workflow so staging picks up the rotated secret.
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(dirname "$SCRIPT_DIR")"
 
-echo "🚀 VoteChain Deployment Environment Setup"
-echo "=========================================="
-echo ""
+# Secrets manager backend selection
+SECRETS_BACKEND="${SECRETS_BACKEND:-github}"
+AWS_SECRET_ID="${AWS_SECRET_ID:-votechain/staging/deploy}"
+AWS_REGION="${AWS_REGION:-us-east-1}"
 
 # Colors for output
 RED='\033[0;31m'
@@ -32,128 +53,303 @@ GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
 NC='\033[0m' # No Color
 
-# Check prerequisites
-echo "📋 Checking prerequisites..."
+# ---------------------------------------------------------------------------
+# Secrets manager helpers
+# ---------------------------------------------------------------------------
 
-if ! command -v stellar &> /dev/null; then
-    echo -e "${YELLOW}ℹ️  Stellar CLI not installed. Installing...${NC}"
-    cargo install --locked stellar-cli --features opt
-fi
+# Push a secret value into the configured secrets manager. The value is passed
+# via stdin/argv to the CLI and is never written to a file or printed.
+put_secret() {
+    local name="$1"
+    local value="$2"
 
-if ! command -v gh &> /dev/null; then
-    echo -e "${RED}❌ GitHub CLI (gh) not found. Please install it:${NC}"
-    echo "   https://cli.github.com"
-    exit 1
-fi
+    case "$SECRETS_BACKEND" in
+        github)
+            printf '%s' "$value" | gh secret set "$name" -R "$REPO_FULL_NAME" >/dev/null
+            ;;
+        aws)
+            # Store all staging secrets as a single JSON blob in AWS Secrets Manager.
+            local payload
+            payload=$(printf '{"%s":"%s"}' "$name" "$value")
+            aws secretsmanager put-secret-value \
+                --secret-id "$AWS_SECRET_ID" \
+                --region "$AWS_REGION" \
+                --secret-string "$payload" >/dev/null
+            ;;
+        *)
+            echo -e "${RED}❌ Unknown SECRETS_BACKEND: $SECRETS_BACKEND (use 'github' or 'aws')${NC}" >&2
+            exit 1
+            ;;
+    esac
+}
 
-if ! gh auth status &> /dev/null; then
-    echo -e "${RED}❌ Not authenticated with GitHub. Run: gh auth login${NC}"
-    exit 1
-fi
+# Fetch a secret value from the configured secrets manager at runtime.
+get_secret() {
+    local name="$1"
 
-echo -e "${GREEN}✓ Prerequisites satisfied${NC}"
-echo ""
+    case "$SECRETS_BACKEND" in
+        github)
+            # GitHub Actions secrets cannot be read back via the API; they are
+            # injected into the workflow environment at runtime instead.
+            echo -e "${RED}❌ GitHub Actions secrets are write-only; read them inside the workflow.${NC}" >&2
+            exit 1
+            ;;
+        aws)
+            aws secretsmanager get-secret-value \
+                --secret-id "$AWS_SECRET_ID" \
+                --region "$AWS_REGION" \
+                --query SecretString --output text \
+                | python3 -c "import json,sys; print(json.load(sys.stdin).get('$name',''))"
+            ;;
+        *)
+            echo -e "${RED}❌ Unknown SECRETS_BACKEND: $SECRETS_BACKEND${NC}" >&2
+            exit 1
+            ;;
+    esac
+}
 
-# Determine if creating new account or using existing
-echo "🔑 Stellar Account Setup"
-echo "========================"
-echo ""
-echo "1. Create NEW testnet deployment account"
-echo "2. Use EXISTING account"
-read -p "Choose (1 or 2): " choice
+# ---------------------------------------------------------------------------
+# Prerequisite checks
+# ---------------------------------------------------------------------------
 
-ACCOUNT_PUBLIC=""
-ACCOUNT_SECRET=""
+check_prerequisites() {
+    echo "📋 Checking prerequisites..."
 
-if [[ "$choice" == "1" ]]; then
+    if ! command -v stellar &> /dev/null; then
+        echo -e "${YELLOW}ℹ️  Stellar CLI not installed. Installing...${NC}"
+        cargo install --locked stellar-cli --features opt
+    fi
+
+    if [[ "$SECRETS_BACKEND" == "github" ]]; then
+        if ! command -v gh &> /dev/null; then
+            echo -e "${RED}❌ GitHub CLI (gh) not found. Please install it:${NC}"
+            echo "   https://cli.github.com"
+            exit 1
+        fi
+        if ! gh auth status &> /dev/null; then
+            echo -e "${RED}❌ Not authenticated with GitHub. Run: gh auth login${NC}"
+            exit 1
+        fi
+    elif [[ "$SECRETS_BACKEND" == "aws" ]]; then
+        if ! command -v aws &> /dev/null; then
+            echo -e "${RED}❌ AWS CLI not found. Please install it:${NC}"
+            echo "   https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html"
+            exit 1
+        fi
+        if ! aws sts get-caller-identity >/dev/null 2>&1; then
+            echo -e "${RED}❌ Not authenticated with AWS. Configure credentials first.${NC}"
+            exit 1
+        fi
+    else
+        echo -e "${RED}❌ Unknown SECRETS_BACKEND: $SECRETS_BACKEND (use 'github' or 'aws')${NC}"
+        exit 1
+    fi
+
+    echo -e "${GREEN}✓ Prerequisites satisfied (backend: $SECRETS_BACKEND)${NC}"
     echo ""
+}
+
+# Resolve repository full name (owner/repo)
+resolve_repo() {
+    REPO_FULL_NAME="${REPO_FULL_NAME:-$(cd "$REPO_DIR" && git remote get-url origin | sed 's/.*://;s/\.git$//')}"
+    echo "📦 Repository: $REPO_FULL_NAME"
+    echo ""
+}
+
+# ---------------------------------------------------------------------------
+# Modes
+# ---------------------------------------------------------------------------
+
+mode_show_secret_id() {
+    echo "Secrets backend: $SECRETS_BACKEND"
+    if [[ "$SECRETS_BACKEND" == "aws" ]]; then
+        echo "AWS Secrets Manager secret id: $AWS_SECRET_ID (region: $AWS_REGION)"
+    else
+        echo "GitHub Actions secrets in repository: $REPO_FULL_NAME"
+        echo "  - SOROBAN_ACCOUNT"
+        echo "  - SOROBAN_SECRET_KEY"
+    fi
+}
+
+mode_rotate_secrets() {
+    echo "🔄 Rotating staging secrets"
+    echo "==========================="
+    echo ""
+    echo "This will generate a NEW keypair and push it directly into the"
+    echo "secrets manager ($SECRETS_BACKEND). The secret is never written to disk."
+    echo ""
+    read -p "Continue? (y/n): " -n 1 -r
+    echo ""
+    if [[ ! $REPLY =~ ^[Yy]$ ]]; then
+        echo -e "${YELLOW}ℹ️  Rotation cancelled${NC}"
+        exit 0
+    fi
+
     read -p "Enter account name (e.g., 'votechain-deploy'): " account_name
-    
     echo -e "${YELLOW}Generating new keypair...${NC}"
-    # Generate keypair
-    KEYPAIR=$(stellar keys generate --network testnet "$account_name" 2>&1)
-    
-    # Extract keys from output
-    ACCOUNT_PUBLIC=$(echo "$KEYPAIR" | grep "Public Key:" | awk '{print $3}')
-    ACCOUNT_SECRET=$(echo "$KEYPAIR" | grep "Secret Key:" | awk '{print $3}')
-    
-    echo -e "${GREEN}✓ Keypair generated${NC}"
+
+    # Generate keypair in memory; do not persist to disk.
+    local keypair public_key secret_key
+    keypair=$(stellar keys generate --network testnet "$account_name" 2>&1)
+    public_key=$(echo "$keypair" | grep "Public Key:" | awk '{print $3}')
+    secret_key=$(echo "$keypair" | grep "Secret Key:" | awk '{print $3}')
+
+    if [[ -z "$public_key" || -z "$secret_key" ]]; then
+        echo -e "${RED}❌ Failed to generate keypair${NC}" >&2
+        exit 1
+    fi
+
+    echo -e "${GREEN}✓ New keypair generated${NC}"
+    echo "   Public Key: $public_key"
+    echo "   Secret Key: [redacted]"
     echo ""
-    echo "📝 New Account Details:"
-    echo "   Public Key:  $ACCOUNT_PUBLIC"
-    echo "   Secret Key:  ${ACCOUNT_SECRET:0:10}...${ACCOUNT_SECRET: -5}"
+
+    echo "Pushing new secrets to secrets manager ($SECRETS_BACKEND)..."
+    put_secret "SOROBAN_ACCOUNT" "$public_key"
+    put_secret "SOROBAN_SECRET_KEY" "$secret_key"
+    echo -e "${GREEN}✓ Secrets rotated in secrets manager${NC}"
     echo ""
-    echo -e "${YELLOW}⚠️  IMPORTANT: Keep the secret key safe!${NC}"
+    echo "🎯 Next steps:"
+    echo "1. Re-run the deploy workflow so staging picks up the rotated secret."
+    echo "2. Revoke the previous key on-chain / remove it from the manager."
+    echo "3. See docs/SECRETS_ROTATION.md for the full rotation runbook."
+}
+
+mode_setup() {
+    echo "🚀 VoteChain Deployment Environment Setup"
+    echo "=========================================="
     echo ""
-    
-    # Offer to fund account via Friendbot
-    echo "🪣 Funding Account via Friendbot..."
-    echo "   URL: https://friendbot.stellar.org/?addr=$ACCOUNT_PUBLIC"
+
+    check_prerequisites
+    resolve_repo
+
+    # Determine if creating new account or using existing
+    echo "🔑 Stellar Account Setup"
+    echo "========================"
     echo ""
-    
-    if command -v curl &> /dev/null; then
-        echo "Attempting to fund account..."
-        if RESPONSE=$(curl -s "https://friendbot.stellar.org/?addr=$ACCOUNT_PUBLIC"); then
-            if echo "$RESPONSE" | grep -q "successful"; then
-                echo -e "${GREEN}✓ Account funded with test XLM${NC}"
+    echo "1. Create NEW testnet deployment account"
+    echo "2. Use EXISTING account"
+    read -p "Choose (1 or 2): " choice
+
+    ACCOUNT_PUBLIC=""
+    ACCOUNT_SECRET=""
+
+    if [[ "$choice" == "1" ]]; then
+        echo ""
+        read -p "Enter account name (e.g., 'votechain-deploy'): " account_name
+
+        echo -e "${YELLOW}Generating new keypair...${NC}"
+        # Generate keypair in memory; never write to disk.
+        KEYPAIR=$(stellar keys generate --network testnet "$account_name" 2>&1)
+
+        # Extract keys from output
+        ACCOUNT_PUBLIC=$(echo "$KEYPAIR" | grep "Public Key:" | awk '{print $3}')
+        ACCOUNT_SECRET=$(echo "$KEYPAIR" | grep "Secret Key:" | awk '{print $3}')
+
+        echo -e "${GREEN}✓ Keypair generated${NC}"
+        echo ""
+        echo "📝 New Account Details:"
+        echo "   Public Key:  $ACCOUNT_PUBLIC"
+        echo "   Secret Key:  [redacted — stored only in secrets manager]"
+        echo ""
+        echo -e "${YELLOW}⚠️  The secret key is never written to disk or printed.${NC}"
+        echo ""
+
+        # Offer to fund account via Friendbot
+        echo "🪣 Funding Account via Friendbot..."
+        echo "   URL: https://friendbot.stellar.org/?addr=$ACCOUNT_PUBLIC"
+        echo ""
+
+        if command -v curl &> /dev/null; then
+            echo "Attempting to fund account..."
+            if RESPONSE=$(curl -s "https://friendbot.stellar.org/?addr=$ACCOUNT_PUBLIC"); then
+                if echo "$RESPONSE" | grep -q "successful"; then
+                    echo -e "${GREEN}✓ Account funded with test XLM${NC}"
+                else
+                    echo -e "${YELLOW}⚠️  Could not auto-fund. Visit URL above to fund manually.${NC}"
+                fi
             else
-                echo -e "${YELLOW}⚠️  Could not auto-fund. Visit URL above to fund manually.${NC}"
+                echo -e "${YELLOW}⚠️  Network error. Visit Friendbot URL above to fund manually.${NC}"
             fi
+        fi
+
+    elif [[ "$choice" == "2" ]]; then
+        echo ""
+        read -p "Enter public key (starting with G): " ACCOUNT_PUBLIC
+        read -sp "Enter secret key (starting with S): " ACCOUNT_SECRET
+        echo ""
+    else
+        echo -e "${RED}Invalid choice${NC}"
+        exit 1
+    fi
+
+    echo ""
+    echo "✅ Account Setup Complete"
+    echo ""
+
+    # Configure secrets in the secrets manager
+    echo "🔐 Configuring Secrets Manager ($SECRETS_BACKEND)"
+    echo "================================================="
+    echo ""
+
+    read -p "Update secrets in secrets manager? (y/n): " -n 1 -r
+    echo ""
+
+    if [[ $REPLY =~ ^[Yy]$ ]]; then
+        echo "Storing SOROBAN_ACCOUNT..."
+        put_secret "SOROBAN_ACCOUNT" "$ACCOUNT_PUBLIC" && \
+            echo -e "${GREEN}✓ SOROBAN_ACCOUNT stored${NC}" || \
+            echo -e "${RED}✗ Failed to store SOROBAN_ACCOUNT${NC}"
+
+        echo "Storing SOROBAN_SECRET_KEY..."
+        put_secret "SOROBAN_SECRET_KEY" "$ACCOUNT_SECRET" && \
+            echo -e "${GREEN}✓ SOROBAN_SECRET_KEY stored${NC}" || \
+            echo -e "${RED}✗ Failed to store SOROBAN_SECRET_KEY${NC}"
+    else
+        echo -e "${YELLOW}ℹ️  Skipping secret configuration${NC}"
+        echo "   Secrets must be added via the secrets manager, never to disk:"
+        if [[ "$SECRETS_BACKEND" == "aws" ]]; then
+            echo "   aws secretsmanager put-secret-value --secret-id $AWS_SECRET_ID --region $AWS_REGION"
         else
-            echo -e "${YELLOW}⚠️  Network error. Visit Friendbot URL above to fund manually.${NC}"
+            echo "   gh secret set SOROBAN_ACCOUNT -R $REPO_FULL_NAME"
+            echo "   gh secret set SOROBAN_SECRET_KEY -R $REPO_FULL_NAME"
         fi
     fi
-    
-elif [[ "$choice" == "2" ]]; then
+
     echo ""
-    read -p "Enter public key (starting with G): " ACCOUNT_PUBLIC
-    read -sp "Enter secret key (starting with S): " ACCOUNT_SECRET
+    echo "✅ Secret Configuration Complete"
     echo ""
-    
-else
-    echo -e "${RED}Invalid choice${NC}"
-    exit 1
+}
+
+# ---------------------------------------------------------------------------
+# Entrypoint
+# ---------------------------------------------------------------------------
+
+MODE="${1:-setup}"
+
+case "$MODE" in
+    setup)
+        mode_setup
+        ;;
+    rotate-secrets)
+        resolve_repo
+        mode_rotate_secrets
+        ;;
+    show-secret-id)
+        resolve_repo
+        mode_show_secret_id
+        ;;
+    *)
+        echo -e "${RED}❌ Unknown mode: $MODE${NC}" >&2
+        echo "Usage: $0 [setup|rotate-secrets|show-secret-id]" >&2
+        exit 1
+        ;;
+esac
+
+# Only run the verification/summary section in setup mode.
+if [[ "$MODE" != "setup" ]]; then
+    exit 0
 fi
-
-echo ""
-echo "✅ Account Setup Complete"
-echo ""
-
-# Get repository info
-REPO_FULL_NAME=$(cd "$REPO_DIR" && git remote get-url origin | sed 's/.*://;s/\.git$//')
-echo "📦 Repository: $REPO_FULL_NAME"
-echo ""
-
-# Configure GitHub Secrets
-echo "🔐 Configuring GitHub Secrets"
-echo "=============================="
-echo ""
-
-read -p "Update GitHub secrets? (y/n): " -n 1 -r
-echo ""
-
-if [[ $REPLY =~ ^[Yy]$ ]]; then
-    echo "Setting SOROBAN_ACCOUNT secret..."
-    gh secret set SOROBAN_ACCOUNT --body "$ACCOUNT_PUBLIC" -R "$REPO_FULL_NAME" 2>/dev/null && \
-        echo -e "${GREEN}✓ SOROBAN_ACCOUNT secret updated${NC}" || \
-        echo -e "${RED}✗ Failed to set SOROBAN_ACCOUNT${NC}"
-    
-    echo "Setting SOROBAN_SECRET_KEY secret..."
-    gh secret set SOROBAN_SECRET_KEY --body "$ACCOUNT_SECRET" -R "$REPO_FULL_NAME" 2>/dev/null && \
-        echo -e "${GREEN}✓ SOROBAN_SECRET_KEY secret updated${NC}" || \
-        echo -e "${RED}✗ Failed to set SOROBAN_SECRET_KEY${NC}"
-else
-    echo -e "${YELLOW}ℹ️  Skipping secret configuration${NC}"
-    echo "   Add secrets manually in GitHub:"
-    echo "   Settings → Secrets and variables → Actions"
-    echo ""
-    echo "   SOROBAN_ACCOUNT = $ACCOUNT_PUBLIC"
-    echo "   SOROBAN_SECRET_KEY = $ACCOUNT_SECRET"
-fi
-
-echo ""
-echo "✅ Secret Configuration Complete"
-echo ""
 
 # Verify deployment configuration
 echo "🔍 Verifying Deployment Configuration"
@@ -163,6 +359,11 @@ echo ""
 # Check config files exist
 if [[ -f "$REPO_DIR/config/testnet.toml" ]]; then
     echo -e "${GREEN}✓ Testnet config found${NC}"
+    # Guard against plaintext secrets accidentally committed to config files.
+    if grep -Eq '(SECRET|PRIVATE|KEY)[[:space:]]*=[[:space:]]*["'"'"']?S[A-Z2-7]{55}' "$REPO_DIR/config/testnet.toml"; then
+        echo -e "${RED}✗ Plaintext secret detected in config/testnet.toml — remove it and use the secrets manager${NC}"
+        exit 1
+    fi
     cat "$REPO_DIR/config/testnet.toml"
 else
     echo -e "${YELLOW}⚠️  Testnet config not found${NC}"
@@ -190,6 +391,7 @@ echo "Account:"
 echo "  Public Key: $ACCOUNT_PUBLIC"
 echo "  Network: Stellar Testnet"
 echo "  RPC: https://soroban-testnet.stellar.org"
+echo "  Secrets backend: $SECRETS_BACKEND"
 echo ""
 
 echo "🎯 Next Steps:"
@@ -207,3 +409,4 @@ echo ""
 echo "For more information, see:"
 echo "  - docs/CD_PIPELINE_SETUP.md"
 echo "  - docs/BRANCH_PROTECTION_SETUP.md"
+echo "  - docs/SECRETS_ROTATION.md"
