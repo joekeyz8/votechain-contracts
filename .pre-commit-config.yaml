@@ -14,6 +14,17 @@
 #
 # Update hook versions:
 #   pre-commit autoupdate
+#
+# CI enforcement:
+#   The CI workflow runs `pre-commit run --all-files` on every pull request
+#   and push to main. A failing hook blocks merge. See CONTRIBUTING.md for
+#   local setup instructions.
+#
+# Baseline file:
+#   `.secrets.baseline` is committed at the repository root and is required
+#   by the detect-secrets hook. If it is missing, regenerate it with:
+#     detect-secrets scan > .secrets.baseline
+#   and review the resulting entries before committing.
 
 repos:
   # detect-secrets — detects high-entropy strings and known secret patterns.
@@ -23,13 +34,15 @@ repos:
       - id: detect-secrets
         name: Detect secrets
         # Exclude generated lock files and test fixtures that may contain
-        # intentional placeholder values.
+        # intentional placeholder values. Keep this list in sync with the
+        # exclusions documented in CONTRIBUTING.md.
         exclude: |
           (?x)^(
             Cargo\.lock|
             .*\.snap|
             .*test.*\.rs|
-            .*test_helpers.*\.rs
+            .*test_helpers.*\.rs|
+            \.secrets\.baseline
           )$
         args: ["--baseline", ".secrets.baseline"]
 
@@ -39,3 +52,12 @@ repos:
     hooks:
       - id: detect-private-key
         name: Detect private keys
+        # Match the detect-secrets exclusions so test fixtures with
+        # intentional placeholder keys do not fail CI.
+        exclude: |
+          (?x)^(
+            Cargo\.lock|
+            .*\.snap|
+            .*test.*\.rs|
+            .*test_helpers.*\.rs
+          )$

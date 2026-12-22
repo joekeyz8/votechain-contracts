@@ -48,15 +48,43 @@ _deploy() {
     --network-passphrase "$passphrase"
 }
 
-TOKEN_ID=$(_deploy target/wasm32-unknown-unknown/release/votechain_token.wasm)
-GOVERNANCE_ID=$(_deploy target/wasm32-unknown-unknown/release/votechain_governance.wasm)
+TOKEN_WASM="target/wasm32-unknown-unknown/release/votechain_token.wasm"
+GOVERNANCE_WASM="target/wasm32-unknown-unknown/release/votechain_governance.wasm"
+
+# Record the previous deployment state so scripts/rollback.sh has a restore point.
+if [[ -f "$ENV_FILE" ]]; then
+  cp "$ENV_FILE" "${ENV_FILE}.prev"
+  echo "Previous deployment state saved to ${ENV_FILE}.prev"
+fi
+
+TOKEN_ID=$(_deploy "$TOKEN_WASM")
+GOVERNANCE_ID=$(_deploy "$GOVERNANCE_WASM")
+
+# Compute WASM hashes of the deployed artifacts (sha256, portable across platforms)
+if command -v sha256sum >/dev/null 2>&1; then
+  TOKEN_WASM_HASH=$(sha256sum "$TOKEN_WASM" | awk '{print $1}')
+  GOVERNANCE_WASM_HASH=$(sha256sum "$GOVERNANCE_WASM" | awk '{print $1}')
+else
+  TOKEN_WASM_HASH=$(shasum -a 256 "$TOKEN_WASM" | awk '{print $1}')
+  GOVERNANCE_WASM_HASH=$(shasum -a 256 "$GOVERNANCE_WASM" | awk '{print $1}')
+fi
 
 # Write (or overwrite) the env file — idempotent
 cat > "$ENV_FILE" <<EOF
 NETWORK=${NETWORK}
 TOKEN_CONTRACT_ID=${TOKEN_ID}
 GOVERNANCE_CONTRACT_ID=${GOVERNANCE_ID}
+TOKEN_WASM_HASH=${TOKEN_WASM_HASH}
+GOVERNANCE_WASM_HASH=${GOVERNANCE_WASM_HASH}
+DEPLOYED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 EOF
+
+# Append to the deployment history for auditability
+HISTORY_FILE=".deploy-history.${NETWORK}"
+printf '%s %s token=%s governance=%s token_hash=%s governance_hash=%s\n' \
+  "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$NETWORK" \
+  "$TOKEN_ID" "$GOVERNANCE_ID" "$TOKEN_WASM_HASH" "$GOVERNANCE_WASM_HASH" \
+  >> "$HISTORY_FILE"
 
 echo "Contract IDs saved to $ENV_FILE"
 echo "  TOKEN_CONTRACT_ID=${TOKEN_ID}"

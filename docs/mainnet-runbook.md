@@ -230,9 +230,131 @@ retention**. See [docs/logging.md](logging.md) for driver configuration and rete
 
 ## Rollback
 
-There is no on-chain contract rollback. Once deployed, a contract is immutable.
+> **Related:** [`scripts/rollback.sh`](../scripts/rollback.sh), [`scripts/deploy_mainnet.sh`](../scripts/deploy_mainnet.sh), [`config/mainnet.toml`](../config/mainnet.toml)
 
-Mitigation options:
+Soroban contracts are immutable once deployed, so a rollback does **not** mutate the
+contract that is already on-chain. Instead, `scripts/rollback.sh` restores the
+**previous contract version** by:
+
+1. Re-deploying the previously released WASM (identified by its SHA-256 hash) as a new
+   contract instance, or re-pointing to the still-live previous contract ID when it was
+   never removed.
+2. Restoring the matching `config/mainnet.toml` (contract IDs + WASM hashes) from the
+   last known-good release.
+3. Verifying the restored contract responds to smoke checks (`total_supply`, admin
+   address, version) before declaring the rollback complete.
+
+### When to roll back
+
+Roll back when a mainnet deployment is confirmed to be faulty and cannot be fixed
+forward quickly. Typical triggers:
+
+| Trigger | Example |
+|---------|---------|
+| Broken contract logic | Governance proposals cannot be created or finalised |
+| Failed smoke test after deploy | `total_supply` call reverts or returns unexpected values |
+| Incorrect admin / config | Admin address or contract ID in `config/mainnet.toml` is wrong |
+| Security incident | Vulnerability discovered in the just-deployed WASM |
+| Indexer/backend incompatibility | New contract events break the indexer with no fast fix |
+
+**Do not roll back** for a transient RPC outage, a lagging indexer (see
+[Indexer Lag](#indexer-lag)), or a cosmetic UI bug — those are handled by restarting
+services or shipping a forward fix.
+
+### Prerequisites
+
+| Check | Command / Location |
+|-------|--------------------|
+| Previous release WASM available | GitHub Release assets for the last good `v*.*.*` tag |
+| Previous `config/mainnet.toml` known | `git log -- config/mainnet.toml` |
+| Deployer key funded | `MAINNET_SECRET_KEY` / `STELLAR_SECRET_KEY` has XLM for fees |
+| Admin key available | `MAINNET_ADMIN_ADDRESS` / `STELLAR_ADMIN_ADDRESS` |
+| Incident acknowledged | Notify on-call and record the rollback in the incident channel |
+
+> **Testnet first:** Before running a rollback on mainnet, rehearse the exact same
+> command against testnet (see [Testing the rollback on testnet](#testing-the-rollback-on-testnet)).
+> The procedure below is validated on testnet before every mainnet use.
+
+### How to run the rollback
+
+#### 1. Dry-run (no transactions sent)
+
+```bash
+# Identify the target version to restore (the last known-good release)
+PREV_TAG=v1.2.2
+
+STELLAR_SECRET_KEY=$KEY \
+STELLAR_ADMIN_ADDRESS=$ADMIN \
+./scripts/rollback.sh --network mainnet --to-tag "$PREV_TAG" --dry-run
+```
+
+The dry-run prints the WASM hash it will deploy, the contract IDs it will restore in
+`config/mainnet.toml`, and the smoke checks it will run. Review the output carefully.
+
+#### 2. Real rollback (requires interactive confirmation)
+
+```bash
+STELLAR_SECRET_KEY=$KEY \
+STELLAR_ADMIN_ADDRESS=$ADMIN \
+./scripts/rollback.sh --network mainnet --to-tag "$PREV_TAG"
+```
+
+The script will:
+- Download the previous release WASM (or use a local `--wasm` path).
+- Deploy it and capture the new contract ID.
+- Update `config/mainnet.toml` with the restored contract IDs and WASM hashes.
+- Run smoke checks against the restored contract.
+
+#### 3. Restore `config/mainnet.toml` and contract IDs
+
+If the script cannot update the config (e.g., running in a restricted environment),
+restore it manually from the last good release:
+
+```bash
+git checkout "$PREV_TAG" -- config/mainnet.toml
+git commit -m "chore: rollback mainnet config to $PREV_TAG [skip ci]"
+git push origin main
+```
+
+Confirm the restored values match the previous release:
+
+```bash
+grep -E 'token_contract_id|governance_contract_id|wasm_hash' config/mainnet.toml
+```
+
+#### 4. Verify the rollback
+
+- [ ] `config/mainnet.toml` points to the restored contract IDs and WASM hashes
+- [ ] Smoke test passes: `total_supply` returns the expected value
+- [ ] Admin address on the restored contract matches `MAINNET_ADMIN_ADDRESS`
+- [ ] Indexer has caught up and the dashboard shows correct proposal states
+- [ ] A GitHub Release / incident note records the rollback and the restored tag
+
+### Testing the rollback on testnet
+
+Every rollback procedure must be rehearsed on testnet before being used on mainnet:
+
+```bash
+# Deploy a known-good version to testnet, then a newer one
+./scripts/deploy_mainnet.sh --testnet
+
+# Rehearse the rollback to the previous testnet version
+STELLAR_SECRET_KEY=$STAGING_KEY \
+STELLAR_ADMIN_ADDRESS=$STAGING_ADMIN \
+./scripts/rollback.sh --network testnet --to-tag "$PREV_TAG" --dry-run
+
+STELLAR_SECRET_KEY=$STAGING_KEY \
+STELLAR_ADMIN_ADDRESS=$STAGING_ADMIN \
+./scripts/rollback.sh --network testnet --to-tag "$PREV_TAG"
+```
+
+Record the testnet rehearsal result (date, tags, contract IDs) in the release notes or
+incident ticket before proceeding to mainnet.
+
+### Fallback mitigations
+
+If a full rollback is not possible (e.g., the previous WASM is unavailable), use these
+mitigations:
 
 1. **Pause the contract** — Call `pause(admin)` to block all state-changing operations.
 2. **Deploy a new version** — Push a new version tag to trigger a new deployment.

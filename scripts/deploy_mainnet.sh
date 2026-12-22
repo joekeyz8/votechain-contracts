@@ -163,6 +163,29 @@ success "Governance contract initialized"
 # ── Save contract IDs ─────────────────────────────────────────────────────────
 echo ""
 info "Saving contract IDs to $ENV_FILE..."
+
+# Back up the previous deployment so scripts/rollback.sh can restore it.
+PREV_ENV_FILE="${ENV_FILE}.prev"
+if [[ -f "$ENV_FILE" ]]; then
+  cp "$ENV_FILE" "$PREV_ENV_FILE"
+  success "Previous deployment backed up to $PREV_ENV_FILE"
+else
+  warn "No existing $ENV_FILE found — skipping backup (first deployment?)"
+fi
+
+# Record the WASM hashes of the artifacts being deployed so a rollback can
+# verify it is restoring the exact previous bytecode.
+hash_wasm() {
+  if command -v sha256sum &>/dev/null; then
+    sha256sum "$1" | awk '{print $1}'
+  else
+    shasum -a 256 "$1" | awk '{print $1}'
+  fi
+}
+
+TOKEN_WASM_HASH="$(hash_wasm "$TOKEN_WASM")"
+GOVERNANCE_WASM_HASH="$(hash_wasm "$GOVERNANCE_WASM")"
+
 cat > "$ENV_FILE" <<EOF
 # VoteChain Mainnet Deployment
 # Generated: $(date -u +"%Y-%m-%dT%H:%M:%SZ")
@@ -170,6 +193,8 @@ VOTECHAIN_TOKEN_CONTRACT_ID=$TOKEN_ID
 VOTECHAIN_GOVERNANCE_CONTRACT_ID=$GOVERNANCE_ID
 STELLAR_ADMIN_ADDRESS=$STELLAR_ADMIN_ADDRESS
 NETWORK=$NETWORK
+VOTECHAIN_TOKEN_WASM_HASH=$TOKEN_WASM_HASH
+VOTECHAIN_GOVERNANCE_WASM_HASH=$GOVERNANCE_WASM_HASH
 EOF
 success "Contract IDs saved to $ENV_FILE"
 

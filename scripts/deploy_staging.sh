@@ -18,12 +18,29 @@
 # Delegates to scripts/deploy.sh (which writes .env.staging), then mirrors
 # the resulting contract IDs into config/staging.toml so the staging config
 # file stays in sync with the latest deployment without manual editing.
+#
+# Before overwriting config/staging.toml, the previous staging config and
+# contract IDs are preserved under .rollback/staging/ so that
+# scripts/rollback.sh can restore the prior staging deployment. (#597)
 set -euo pipefail
-
-NETWORK=staging ./scripts/deploy.sh
 
 ENV_FILE=".env.staging"
 CONFIG_FILE="config/staging.toml"
+ROLLBACK_DIR=".rollback/staging"
+
+# Preserve the previous staging deployment before deploy.sh overwrites it.
+# This must happen before the deployment so that a failed deploy still leaves
+# the last known-good state available for rollback.
+if [[ -f "$CONFIG_FILE" ]]; then
+  mkdir -p "$ROLLBACK_DIR"
+  cp "$CONFIG_FILE" "$ROLLBACK_DIR/staging.toml.prev"
+  if [[ -f "$ENV_FILE" ]]; then
+    cp "$ENV_FILE" "$ROLLBACK_DIR/.env.staging.prev"
+  fi
+  echo "Previous staging config preserved in $ROLLBACK_DIR"
+fi
+
+NETWORK=staging ./scripts/deploy.sh
 
 if [[ -f "$ENV_FILE" && -f "$CONFIG_FILE" ]]; then
   # shellcheck source=/dev/null

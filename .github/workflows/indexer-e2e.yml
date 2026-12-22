@@ -28,10 +28,16 @@ on:
       - 'indexer/**'
       - 'contracts/**'
       - 'tests/indexer_e2e/**'
+      - '.github/workflows/indexer-e2e.yml'
   schedule:
     # Nightly at 02:00 UTC
     - cron: '0 2 * * *'
 
+# NOTE: The `indexer-e2e` job below must be configured as a required status
+# check in branch protection for `main` and `develop` so that PRs touching
+# `indexer/`, `contracts/`, or `tests/indexer_e2e/` cannot merge on a
+# regression. This workflow intentionally has no `continue-on-error` on any
+# step so that any indexer regression fails the job.
 jobs:
   indexer-e2e:
     name: Indexer End-to-End Tests
