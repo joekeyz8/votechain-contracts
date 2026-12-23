@@ -33,7 +33,7 @@
  * At least one notification channel (Discord or Telegram) must be configured.
  */
 
-import { createHash, randomBytes } from "crypto";
+import { createHash } from "crypto";
 import { promises as fs } from "fs";
 
 interface Proposal {
@@ -70,18 +70,43 @@ interface DigestEvent {
 
 // ── Channel configuration ───────────────────────────────────────────────────
 
-const DISCORD_WEBHOOK = process.env.DISCORD_WEBHOOK_URL;
-const TELEGRAM_BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
-const TELEGRAM_CHAT_ID = process.env.TELEGRAM_CHAT_ID;
+// Channel settings are read at call time so tests can point the bot at a mock
+// webhook/API without reloading the module.
+function discordWebhook(): string | undefined {
+  return process.env.DISCORD_WEBHOOK_URL;
+}
 
-const API_URL = (process.env.API_URL ?? "http://localhost:3001").replace(/\/$/, "");
-const FRONTEND_URL = (process.env.FRONTEND_URL ?? "http://localhost:3000").replace(/\/$/, "");
-const POLL_INTERVAL_MS = Number(process.env.POLL_INTERVAL_MS ?? 30000);
-const DIGEST_INTERVAL_MS = Number(
-  process.env.DIGEST_INTERVAL_MS ?? 7 * 24 * 60 * 60 * 1000,
-);
-const DIGEST_FROM_EMAIL = process.env.DIGEST_FROM_EMAIL ?? "governance@votechain.local";
-const DIGEST_STORE_PATH = process.env.DIGEST_STORE_PATH ?? "";
+function telegramBotToken(): string | undefined {
+  return process.env.TELEGRAM_BOT_TOKEN;
+}
+
+function telegramChatId(): string | undefined {
+  return process.env.TELEGRAM_CHAT_ID;
+}
+
+function apiUrl(): string {
+  return (process.env.API_URL ?? "http://localhost:3001").replace(/\/$/, "");
+}
+
+function frontendUrl(): string {
+  return (process.env.FRONTEND_URL ?? "http://localhost:3000").replace(/\/$/, "");
+}
+
+function pollIntervalMs(): number {
+  return Number(process.env.POLL_INTERVAL_MS ?? 30000);
+}
+
+function digestIntervalMs(): number {
+  return Number(process.env.DIGEST_INTERVAL_MS ?? 7 * 24 * 60 * 60 * 1000);
+}
+
+function digestFromEmail(): string {
+  return process.env.DIGEST_FROM_EMAIL ?? "governance@votechain.local";
+}
+
+function digestStorePath(): string {
+  return process.env.DIGEST_STORE_PATH ?? "";
+}
 
 const FINAL_STATES = new Set([
   "passed",
@@ -119,9 +144,10 @@ function normaliseEmail(email: string): string {
 async function loadSubscribers(): Promise<void> {
   if (subscribersLoaded) return;
   subscribersLoaded = true;
-  if (!DIGEST_STORE_PATH) return;
+  const storePath = digestStorePath();
+  if (!storePath) return;
   try {
-    const raw = await fs.readFile(DIGEST_STORE_PATH, "utf8");
+    const raw = await fs.readFile(storePath, "utf8");
     const parsed = JSON.parse(raw) as DigestSubscriber[];
     for (const sub of parsed) {
       if (sub?.email) subscribers.set(normaliseEmail(sub.email), sub);
@@ -133,9 +159,10 @@ async function loadSubscribers(): Promise<void> {
 }
 
 async function persistSubscribers(): Promise<void> {
-  if (!DIGEST_STORE_PATH) return;
+  const storePath = digestStorePath();
+  if (!storePath) return;
   const data = JSON.stringify([...subscribers.values()], null, 2);
-  await fs.writeFile(DIGEST_STORE_PATH, data, "utf8");
+  await fs.writeFile(storePath, data, "utf8");
 }
 
 /** Subscribes an email address to the weekly governance digest. */
@@ -181,7 +208,7 @@ export async function activeSubscribers(): Promise<DigestSubscriber[]> {
 }
 
 export function unsubscribeUrl(token: string): string {
-  return `${FRONTEND_URL}/digest/unsubscribe?token=${encodeURIComponent(token)}`;
+  return `${frontendUrl()}/digest/unsubscribe?token=${encodeURIComponent(token)}`;
 }
 
 // ── Helpers ────────────────────────────────────────────────────────────────
@@ -193,7 +220,13 @@ function stateOf(p: Proposal): string {
 
 /** Whether at least one notification channel is configured. */
 function hasChannel(): boolean {
-  return Boolean(DISCORD_WEBHOOK) || Boolean(TELEGRAM_BOT_TOKEN && TELEGRAM_CHAT_ID);
+  return Boolean(discordWebhook()) || Boolean(telegramBotToken() && telegramChatId());
+}
+
+/** Clears the deduplication cache. Exported for tests only. */
+export function resetForTesting(): void {
+  seen.clear();
+  initialised = false;
 }
 
 // ── Message formatters ─────────────────────────────────────────────────────
@@ -204,7 +237,7 @@ function hasChannel(): boolean {
  */
 export function formatDiscordMessage(kind: EventKind, p: Proposal): string {
   const title = p.title ?? "(untitled)";
-  const link = `${FRONTEND_URL}/proposals/${p.id}`;
+  const link = `${frontendUrl()}/proposals/${p.id}`;
   const headline: Record<EventKind, string> = {
     ProposalCreated: "🗳️ **New proposal created**",
     ProposalFinalised: "✅ **Proposal finalised**",
@@ -236,7 +269,7 @@ function escapeTelegram(text: string): string {
  */
 export function formatTelegramMessage(kind: EventKind, p: Proposal): string {
   const title = escapeTelegram(p.title ?? "(untitled)");
-  const link = `${FRONTEND_URL}/proposals/${p.id}`;
+  const link = `${frontendUrl()}/proposals/${p.id}`;
   const state = stateOf(p);
   const headline: Record<EventKind, string> = {
     ProposalCreated: "🗳️ *New proposal created*",
@@ -255,8 +288,33 @@ export function formatTelegramMessage(kind: EventKind, p: Proposal): string {
 
 /** Posts a message to Discord via an incoming webhook. */
 async function postDiscord(content: string): Promise<void> {
-  if (!DISCORD_WEBHOOK) return;
-  const res = await fetch(DISCORD_WEBHOOK, {
+  const webhook = discordWebhook();
+  if (!webhook) return;
+  const res = await fetch(webhook, {
+>>>> REPLACE
+
+<<<<<<< SEARCH
+async function postTelegram(content: string): Promise<void> {
+  if (!TELEGRAM_BOT_TOKEN || !TELEGRAM_CHAT_ID) return;
+  const res = await fetch(
+    `https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        chat_id: TELEGRAM_CHAT_ID,
+=======
+async function postTelegram(content: string): Promise<void> {
+  const token = telegramBotToken();
+  const chatId = telegramChatId();
+  if (!token || !chatId) return;
+  const res = await fetch(
+    `https://api.telegram.org/bot${token}/sendMessage`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        chat_id: chatId,
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ content }),
@@ -297,10 +355,10 @@ async function postTelegram(content: string): Promise<void> {
 async function notify(kind: EventKind, p: Proposal): Promise<void> {
   const tasks: Promise<void>[] = [];
 
-  if (DISCORD_WEBHOOK) {
+  if (discordWebhook()) {
     tasks.push(postDiscord(formatDiscordMessage(kind, p)));
   }
-  if (TELEGRAM_BOT_TOKEN && TELEGRAM_CHAT_ID) {
+  if (telegramBotToken() && telegramChatId()) {
     tasks.push(postTelegram(formatTelegramMessage(kind, p)));
   }
 
@@ -316,7 +374,7 @@ function recordDigestEvent(event: DigestEvent): void {
 }
 
 async function fetchVotes(): Promise<Vote[]> {
-  const res = await fetch(`${API_URL}/votes`);
+  const res = await fetch(`${apiUrl()}/votes`);
   if (!res.ok) throw new Error(`API returned ${res.status}`);
   const body = (await res.json()) as Vote[] | { data?: Vote[]; votes?: Vote[] };
   if (Array.isArray(body)) return body;
@@ -373,7 +431,7 @@ export async function sendDigestEmail(
   subject: string,
   body: string,
 ): Promise<void> {
-  console.log(`[digest] would send "${subject}" to ${to} from ${DIGEST_FROM_EMAIL}`);
+  console.log(`[digest] would send "${subject}" to ${to} from ${digestFromEmail()}`);
   void body;
 }
 
@@ -382,7 +440,7 @@ export async function sendDigestEmail(
  * run and emails each active subscriber their personalised digest.
  */
 export async function runDigest(now: Date = new Date()): Promise<number> {
-  const since = new Date(now.getTime() - DIGEST_INTERVAL_MS);
+  const since = new Date(now.getTime() - digestIntervalMs());
   const recipients = await activeSubscribers();
   let sent = 0;
   for (const sub of recipients) {
@@ -402,7 +460,7 @@ export async function runDigest(now: Date = new Date()): Promise<number> {
 // ── Proposal polling ───────────────────────────────────────────────────────
 
 async function fetchProposals(): Promise<Proposal[]> {
-  const res = await fetch(`${API_URL}/proposals`);
+  const res = await fetch(`${apiUrl()}/proposals`);
   if (!res.ok) throw new Error(`API returned ${res.status}`);
   const body = (await res.json()) as
     | Proposal[]
@@ -482,11 +540,11 @@ async function main(): Promise<void> {
   }
 
   const channels: string[] = [];
-  if (DISCORD_WEBHOOK) channels.push("Discord");
-  if (TELEGRAM_BOT_TOKEN && TELEGRAM_CHAT_ID) channels.push("Telegram");
+  if (discordWebhook()) channels.push("Discord");
+  if (telegramBotToken() && telegramChatId()) channels.push("Telegram");
 
   console.log(
-    `Governance alerts bot polling ${API_URL}/proposals every ${POLL_INTERVAL_MS}ms → ${channels.join(", ")}`,
+    `Governance alerts bot polling ${apiUrl()}/proposals every ${pollIntervalMs()}ms → ${channels.join(", ")}`,
   );
 
   let lastDigest = Date.now();
@@ -497,7 +555,7 @@ async function main(): Promise<void> {
     } catch (err) {
       console.error("Poll failed:", err);
     }
-    if (Date.now() - lastDigest >= DIGEST_INTERVAL_MS) {
+    if (Date.now() - lastDigest >= digestIntervalMs()) {
       try {
         await runDigest();
       } catch (err) {
@@ -505,7 +563,7 @@ async function main(): Promise<void> {
       }
       lastDigest = Date.now();
     }
-    await new Promise((r) => setTimeout(r, POLL_INTERVAL_MS));
+    await new Promise((r) => setTimeout(r, pollIntervalMs()));
   }
 }
 
