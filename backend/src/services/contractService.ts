@@ -17,10 +17,11 @@
  * on Stellar Soroban via RPC.
  */
 
+import { getConfig } from "../config";
 import {
   Contract,
   Networks,
-  SorobanRpc,
+  rpc as SorobanRpc,
   TransactionBuilder,
   nativeToScVal,
   scValToNative,
@@ -250,6 +251,26 @@ export class ContractService {
     return this.invoke(signerKeypair, op, (native) => BigInt(native as string | number | bigint));
   }
 
+  /** Minimum resource fee (stroops) for cast_vote; simulates only, never submits. */
+  async estimateCastVoteResourceFee(
+    voter: string,
+    proposalId: bigint,
+    vote: "Yes" | "No" | "Abstain"
+  ): Promise<bigint> {
+    const op = this.contract.call(
+      "cast_vote",
+      nativeToScVal(voter, { type: "address" }),
+      nativeToScVal(proposalId, { type: "u64" }),
+      voteToScVal(vote),
+      xdr.ScVal.scvVoid()
+    );
+    const { simulated } = await this.buildAndSimulate(voter, op);
+    if (!SorobanRpc.Api.isSimulationSuccess(simulated)) {
+      throw new Error("Contract simulation did not succeed");
+    }
+    return BigInt(simulated.minResourceFee);
+  }
+
   async castVote(
     signerKeypair: Keypair,
     voter: string,
@@ -343,9 +364,9 @@ export class ContractService {
 
 // Factory function to create ContractService from environment variables
 export function createContractServiceFromEnv(): ContractService {
-  const rpcUrl = process.env.SOROBAN_RPC_URL ?? "https://soroban-testnet.stellar.org";
-  const networkPassphrase = process.env.STELLAR_NETWORK_PASSPHRASE ?? Networks.TESTNET;
-  const contractId = process.env.GOVERNANCE_CONTRACT_ID ?? "";
+  const rpcUrl = getConfig().sorobanRpcUrl;
+  const networkPassphrase = getConfig().networkPassphrase;
+  const contractId = getConfig().governanceContractId;
 
   if (!contractId) {
     throw new Error("GOVERNANCE_CONTRACT_ID environment variable not set");

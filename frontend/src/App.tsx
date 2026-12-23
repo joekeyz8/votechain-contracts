@@ -24,6 +24,8 @@ import { NavHeader } from "./components/NavHeader";
 import { useTranslation } from "react-i18next";
 import { useTransactionStatus } from "./hooks/useTransactionStatus";
 import { TransactionToast } from "./components/TransactionToast";
+import { NotificationProvider } from "./context/NotificationContext";
+import { OnboardingTour } from "./components/OnboardingTour";
 
 /**
  * Page components — consumed lazily to keep the initial bundle small.
@@ -136,6 +138,8 @@ function AppRoutes() {
           </Routes>
         </React.Suspense>
       </main>
+      {/* Issue #695 — first-visit onboarding tour (dismissible, replayable) */}
+      <OnboardingTour />
     </>
   );
 }
@@ -143,9 +147,11 @@ function AppRoutes() {
 export default function App() {
   return (
     <ErrorBoundary section="App">
-      <BrowserRouter>
-        <AppRoutes />
-      </BrowserRouter>
+      <NotificationProvider>
+        <BrowserRouter>
+          <AppRoutes />
+        </BrowserRouter>
+      </NotificationProvider>
     </ErrorBoundary>
   );
 }
