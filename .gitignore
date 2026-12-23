@@ -3,6 +3,8 @@ target/
 .env.local
 .env.testnet
 .env.mainnet
+.env.*
+!.env.example
 *.wasm
 
 # Node
@@ -42,9 +44,6 @@ contracts/governance/test_snapshots/
 contracts/token/test_snapshots/
 
 # Build artifacts
-dist/
-build/
-out/
 *.tsbuildinfo
 
 # Frontend build output
@@ -52,21 +51,11 @@ frontend/dist/
 frontend/build/
 
 # Coverage output
-coverage/
 lcov.info
-*.lcov
 
 # Rust incremental / debug artifacts
 **/*.d
 debug/
-
-# Editor / OS
-.DS_Store
-Thumbs.db
-.idea/
-.vscode/
-*.swp
-*.swo
 
 # Fuzz artefacts (corpus kept, but generated findings not tracked)
 fuzz/artifacts/
@@ -76,3 +65,13 @@ fuzz/artifacts/
 *.tfstate.backup
 .terraform/
 .terraform.lock.hcl
+
+# Test snapshots (vitest/jest)
+**/__snapshots__/
+**/*.snap
+
+# Local env overrides
+.env.*.local
+
+# Lock files (backend managed separately)
+frontend/package-lock.json
