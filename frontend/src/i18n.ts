@@ -20,8 +20,66 @@ const supportedLanguage = typeof navigator !== "undefined" && navigator.language
   ? "en"
   : "en";
 
+const extraTranslations = {
+  parameterDiff: {
+    heading: "What this proposal changes",
+    configKey: "Config key",
+    currentValue: "Current value",
+    proposedValue: "Proposed value",
+    was: "was",
+    becomes: "becomes",
+    unchanged: "No change",
+    emptyValue: "(empty)"
+  },
+  notifications: {
+    bellLabel: "Notifications",
+    bellLabelWithCount: "Notifications, {{count}} unread",
+    unreadCount: "{{count}} unread",
+    title: "Notifications",
+    empty: "No notifications yet",
+    markRead: "Mark as read",
+    markAllRead: "Mark all as read",
+    dismiss: "Dismiss",
+    close: "Close",
+    statePassed: "Proposal passed",
+    stateRejected: "Proposal rejected",
+    stateExecuted: "Proposal executed",
+    proposalFallback: "Proposal #{{id}}"
+  },
+  onboardingTour: {
+    replay: "Replay tour",
+    next: "Next",
+    back: "Back",
+    skip: "Skip",
+    finish: "Finish",
+    stepProgress: "Step {{current}} of {{total}}",
+    steps: {
+      proposals: {
+        title: "Proposals",
+        body: "Browse proposals here. Each one describes a change the community can vote on."
+      },
+      votingWeight: {
+        title: "Voting weight",
+        body: "Your voting weight depends on the tokens you hold. It is shown next to each vote option."
+      },
+      wallet: {
+        title: "Wallet",
+        body: "Connect your wallet to vote and to create proposals. Your address is shown in the header."
+      }
+    }
+  }
+};
+
+const mergedEn = {
+  ...en,
+  ...extraTranslations,
+  parameterDiff: { ...(en as Record<string, unknown>).parameterDiff, ...extraTranslations.parameterDiff },
+  notifications: { ...(en as Record<string, unknown>).notifications, ...extraTranslations.notifications },
+  onboardingTour: { ...(en as Record<string, unknown>).onboardingTour, ...extraTranslations.onboardingTour }
+};
+
 void i18n.use(initReactI18next).init({
-  resources: { en: { translation: en } },
+  resources: { en: { translation: mergedEn } },
   lng: supportedLanguage,
   fallbackLng: "en",
   interpolation: { escapeValue: false }
