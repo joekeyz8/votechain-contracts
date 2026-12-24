@@ -272,3 +272,28 @@ updates:
         applies-to: "security-updates"
         patterns:
           - "*"
+
+  # ── Stellar quickstart image ──────────────────────────────────────────────────
+  # The local dev stack pins stellar/quickstart to an explicit version (see
+  # docker-compose.yml and docs/runbooks/quickstart-upgrade.md). Dependabot
+  # opens a PR whenever a newer quickstart tag is published so the pin never
+  # drifts silently. Bumps are grouped into a single PR per run.
+  - package-ecosystem: "docker-compose"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    open-pull-requests-limit: 3
+    labels:
+      - "dependencies"
+      - "docker"
+      - "stellar-quickstart"
+    allow:
+      - dependency-name: "stellar/quickstart"
+    groups:
+      stellar-quickstart:
+        patterns:
+          - "stellar/quickstart"
+        update-types:
+          - "minor"
+          - "patch"
