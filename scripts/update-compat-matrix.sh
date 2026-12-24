@@ -19,18 +19,57 @@
 # and last-tested date, then commits the change via the GitHub Actions bot.
 #
 # Usage:
-#   ./scripts/update-compat-matrix.sh <protocol_version>
+#   ./scripts/update-compat-matrix.sh [--check] <protocol_version>
+#
+# Options:
+#   --check   Regenerate the matrix and exit non-zero if docs/compatibility.md
+#             differs from the checked-in version. Does not commit or modify
+#             the working tree.
 #
 # Environment variables:
 #   GITHUB_TOKEN — GitHub token for committing (set by Actions)
 #   GIT_AUTHOR_NAME, GIT_AUTHOR_EMAIL — optional override for commit identity
+#   COMPAT_DATE — optional override for the "last verified" date (YYYY-MM-DD);
+#                 defaults to today's UTC date. Useful for deterministic CI runs.
 set -euo pipefail
 
-PROTOCOL_VERSION="${1:-}"
+CHECK_MODE=0
+PROTOCOL_VERSION=""
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --check)
+      CHECK_MODE=1
+      shift
+      ;;
+    -h|--help)
+      sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
+      exit 0
+      ;;
+    --)
+      shift
+      break
+      ;;
+    -*)
+      echo "Error: unknown option: $1" >&2
+      echo "Usage: $0 [--check] <protocol_version>" >&2
+      exit 1
+      ;;
+    *)
+      if [[ -z "$PROTOCOL_VERSION" ]]; then
+        PROTOCOL_VERSION="$1"
+      else
+        echo "Error: unexpected argument: $1" >&2
+        exit 1
+      fi
+      shift
+      ;;
+  esac
+done
 
 if [[ -z "$PROTOCOL_VERSION" ]]; then
   echo "Error: protocol version argument is required" >&2
-  echo "Usage: $0 <protocol_version>" >&2
+  echo "Usage: $0 [--check] <protocol_version>" >&2
   exit 1
 fi
 
@@ -41,33 +80,51 @@ if [[ ! -f "$COMPAT_FILE" ]]; then
   exit 1
 fi
 
-# Get current date in ISO format
-CURRENT_DATE=$(date -u +"%Y-%m-%d")
+# Get current date in ISO format (overridable for deterministic runs)
+CURRENT_DATE="${COMPAT_DATE:-$(date -u +"%Y-%m-%d")}"
 
 echo "Updating compatibility matrix with protocol version $PROTOCOL_VERSION (tested $CURRENT_DATE)"
 
+# Work on a temporary copy so --check mode never mutates the checked-in file.
+WORK_FILE=$(mktemp)
+trap 'rm -f "$WORK_FILE"' EXIT
+cp "$COMPAT_FILE" "$WORK_FILE"
+
 # Update the "Stellar Testnet (current protocol)" line in the testing section
 # to reflect the latest tested protocol version and date.
-if grep -q "Last tested against testnet protocol" "$COMPAT_FILE"; then
-  sed -i "s/Last tested against testnet protocol.*$/Last tested against testnet protocol $PROTOCOL_VERSION ($CURRENT_DATE)/" "$COMPAT_FILE"
+if grep -q "Last tested against testnet protocol" "$WORK_FILE"; then
+  sed -i "s/Last tested against testnet protocol.*$/Last tested against testnet protocol $PROTOCOL_VERSION ($CURRENT_DATE)/" "$WORK_FILE"
 else
   # Insert a line after the "Stellar Testnet (current protocol)" bullet
-  sed -i "/Stellar Testnet (current protocol)/a - Last tested against testnet protocol $PROTOCOL_VERSION ($CURRENT_DATE)" "$COMPAT_FILE"
+  sed -i "/Stellar Testnet (current protocol)/a - Last tested against testnet protocol $PROTOCOL_VERSION ($CURRENT_DATE)" "$WORK_FILE"
 fi
 
 # Update the SDK and Tooling Requirements table — update the "Tested" column
 # for soroban-sdk and Stellar CLI rows with the current date if the protocol
 # version changed.
-if grep -q "Last verified:" "$COMPAT_FILE"; then
-  sed -i "s/Last verified:.*$/Last verified: $CURRENT_DATE (protocol $PROTOCOL_VERSION)/" "$COMPAT_FILE"
+if grep -q "Last verified:" "$WORK_FILE"; then
+  sed -i "s/Last verified:.*$/Last verified: $CURRENT_DATE (protocol $PROTOCOL_VERSION)/" "$WORK_FILE"
 else
   # Add a "Last verified" note at the end of the Testing section
-  sed -i "/Reporting Compatibility Issues/i - Last verified: $CURRENT_DATE (protocol $PROTOCOL_VERSION)" "$COMPAT_FILE"
+  sed -i "/Reporting Compatibility Issues/i - Last verified: $CURRENT_DATE (protocol $PROTOCOL_VERSION)" "$WORK_FILE"
 fi
 
+if [[ "$CHECK_MODE" -eq 1 ]]; then
+  if diff -u "$COMPAT_FILE" "$WORK_FILE"; then
+    echo "Compatibility matrix is up to date (protocol $PROTOCOL_VERSION, $CURRENT_DATE)."
+    exit 0
+  else
+    echo "Error: $COMPAT_FILE is out of date. Run ./scripts/update-compat-matrix.sh $PROTOCOL_VERSION and commit the result." >&2
+    exit 1
+  fi
+fi
+
+# Apply the regenerated content to the checked-in file.
+cp "$WORK_FILE" "$COMPAT_FILE"
+
 # Configure git for the bot commit
-git config user.name "github-actions[bot]"
-git config user.email "github-actions[bot]@users.noreply.github.com"
+git config user.name "${GIT_AUTHOR_NAME:-github-actions[bot]}"
+git config user.email "${GIT_AUTHOR_EMAIL:-github-actions[bot]@users.noreply.github.com}"
 
 # Stage and commit the update
 git add "$COMPAT_FILE"

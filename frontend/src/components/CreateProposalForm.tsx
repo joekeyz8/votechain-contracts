@@ -31,6 +31,7 @@
 
 import React, { useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import { uploadToIpfs } from '../utils/ipfs';
 import { createProposal } from '../services/governanceContract';
 
 // ── Types ────────────────────────────────────────────────────────────────────
@@ -47,6 +48,69 @@ export interface CreateProposalFormProps {
   onSuccess?: (proposalId: string) => void;
   /** Called when the user clicks "Cancel". */
   onCancel?: () => void;
+  /**
+   * Optional draft used to prefill the form (e.g. when cloning an existing
+   * proposal).  The prefilled values remain fully editable and are never
+   * submitted automatically.
+   */
+  initialDraft?: Partial<CreateProposalPayload>;
+}
+
+// ── Clone helper ──────────────────────────────────────────────────────────────
+
+/**
+ * Minimal shape of an existing proposal as returned by the API.  Only the
+ * parameter fields are used when cloning; state fields (votes, timestamps,
+ * state, proposer, etc.) are intentionally ignored.
+ */
+export interface CloneableProposal {
+  title?: string | null;
+  description?: string | null;
+  quorum?: number | string | null;
+  duration?: number | string | null;
+  // State fields — present on the source object but never copied:
+  votes?: unknown;
+  votesFor?: unknown;
+  votesAgainst?: unknown;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+  startTime?: unknown;
+  endTime?: unknown;
+  state?: unknown;
+  status?: unknown;
+  proposer?: unknown;
+  proposerAddress?: unknown;
+  id?: unknown;
+}
+
+/**
+ * Maps an existing proposal to an editable draft containing only the
+ * parameter fields (title, description, quorum, duration).  State fields such
+ * as votes, timestamps, state and proposer are explicitly excluded.
+ */
+export function proposalToDraft(proposal: CloneableProposal): Partial<CreateProposalPayload> {
+  const draft: Partial<CreateProposalPayload> = {};
+
+  if (typeof proposal.title === 'string') {
+    draft.title = proposal.title;
+  }
+  if (typeof proposal.description === 'string') {
+    draft.description = proposal.description;
+  }
+  if (proposal.quorum !== undefined && proposal.quorum !== null && proposal.quorum !== '') {
+    const quorumNum = Number(proposal.quorum);
+    if (!Number.isNaN(quorumNum)) {
+      draft.quorum = quorumNum;
+    }
+  }
+  if (proposal.duration !== undefined && proposal.duration !== null && proposal.duration !== '') {
+    const durationNum = Number(proposal.duration);
+    if (!Number.isNaN(durationNum)) {
+      draft.duration = durationNum;
+    }
+  }
+
+  return draft;
 }
 
 // ── Validation helpers ────────────────────────────────────────────────────────
@@ -55,6 +119,34 @@ const TITLE_MAX = 128;
 const DESCRIPTION_MAX = 1024;
 const DURATION_MIN = 60;
 const DURATION_MAX = 2_592_000; // 30 days in seconds
+
+// Descriptions longer than this are pinned to IPFS; the on-chain description
+// then carries a short excerpt plus a CID marker instead of the full text.
+const IPFS_THRESHOLD = 512;
+const IPFS_MARKER_PREFIX = 'ipfs://';
+const IPFS_EXCERPT_MAX = DESCRIPTION_MAX - IPFS_MARKER_PREFIX.length - 64; // room for CID + separator
+
+/**
+ * Build the on-chain description for a proposal.
+ *
+ * Short descriptions are stored verbatim.  Long descriptions are pinned to
+ * IPFS and replaced by an excerpt followed by an `ipfs://<cid>` marker, which
+ * always fits within DESCRIPTION_MAX.
+ */
+async function encodeDescriptionForChain(description: string): Promise<string> {
+  if (description.length <= IPFS_THRESHOLD) return description;
+
+  const cid = await uploadToIpfs(description);
+  const marker = `${IPFS_MARKER_PREFIX}${cid}`;
+  const excerpt = description.slice(0, Math.max(0, IPFS_EXCERPT_MAX)).trimEnd();
+  const encoded = `${excerpt}\n\n${marker}`;
+
+  // Defensive: never exceed the on-chain limit even if the CID is unusually long.
+  if (encoded.length > DESCRIPTION_MAX) {
+    return marker.slice(0, DESCRIPTION_MAX);
+  }
+  return encoded;
+}
 
 interface FormErrors {
   title?: string;
@@ -120,14 +212,22 @@ const DURATION_PRESETS: { label: string; seconds: number }[] = [
 
 // ── Component ─────────────────────────────────────────────────────────────────
 
-export function CreateProposalForm({ onSuccess, onCancel }: CreateProposalFormProps) {
+export function CreateProposalForm({
+  onSuccess,
+  onCancel,
+  initialDraft,
+}: CreateProposalFormProps) {
   const { t } = useTranslation();
 
-  // Form field state
-  const [title, setTitle] = useState('');
-  const [description, setDescription] = useState('');
-  const [quorum, setQuorum] = useState('');
-  const [duration, setDuration] = useState('');
+  // Form field state — seeded from the optional draft (clone) when provided.
+  const [title, setTitle] = useState(initialDraft?.title ?? '');
+  const [description, setDescription] = useState(initialDraft?.description ?? '');
+  const [quorum, setQuorum] = useState(
+    initialDraft?.quorum !== undefined ? String(initialDraft.quorum) : '',
+  );
+  const [duration, setDuration] = useState(
+    initialDraft?.duration !== undefined ? String(initialDraft.duration) : '',
+  );
 
   // UI state
   const [errors, setErrors] = useState<FormErrors>({});
@@ -172,16 +272,44 @@ export function CreateProposalForm({ onSuccess, onCancel }: CreateProposalFormPr
       return;
     }
 
-    const payload: CreateProposalPayload = {
-      title: title.trim(),
-      description: description.trim(),
-      quorum: Number(quorum),
-      duration: Number(duration),
-    };
-
     setSubmitting(true);
     try {
-      const proposalId = await createProposal(payload);
+      const trimmedDescription = description.trim();
+      let onChainDescription: string;
+      try {
+        onChainDescription = await encodeDescriptionForChain(trimmedDescription);
+      } catch (ipfsErr: unknown) {
+        const ipfsMsg =
+          (ipfsErr as { message?: string })?.message ??
+          t('createProposal.ipfsUploadError');
+        throw new Error(ipfsMsg);
+      }
+
+      const payload: CreateProposalPayload = {
+        title: title.trim(),
+        description: onChainDescription,
+        quorum: Number(quorum),
+        duration: Number(duration),
+      };
+
+      const res = await fetch('/api/proposals', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify(payload),
+      });
+
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}));
+        throw new Error(
+          (body as { error?: string }).error ??
+            t('createProposal.submitError', { status: res.status }),
+        );
+      }
+
+      const data = await res.json();
+      const proposalId: string = String(
+        (data as { id?: string | number }).id ?? (data as { proposal_id?: string | number }).proposal_id ?? '',
+      );
       setCreatedProposalId(proposalId);
       onSuccess?.(proposalId);
     } catch (err: unknown) {
@@ -241,6 +369,11 @@ export function CreateProposalForm({ onSuccess, onCancel }: CreateProposalFormPr
           <div style={styles.reviewRow}>
             <dt style={styles.reviewLabel}>{t('createProposal.descriptionLabel')}</dt>
             <dd style={styles.reviewValue}>{description.trim()}</dd>
+            {description.trim().length > IPFS_THRESHOLD && (
+              <dd style={styles.reviewNote}>
+                {t('createProposal.ipfsNote')}
+              </dd>
+            )}
           </div>
           <div style={styles.reviewRow}>
             <dt style={styles.reviewLabel}>{t('createProposal.quorumLabel')}</dt>
@@ -622,5 +755,10 @@ const styles: Record<string, React.CSSProperties> = {
     color: '#e0e0e0',
     whiteSpace: 'pre-wrap',
     overflowWrap: 'anywhere',
+  },
+  reviewNote: {
+    margin: '6px 0 0',
+    fontSize: 12,
+    color: '#888',
   },
 };

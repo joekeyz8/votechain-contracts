@@ -14,6 +14,7 @@ on:
       - 'scripts/deploy.sh'
       - 'scripts/deploy_staging.sh'
       - 'scripts/smoke_test_staging.sh'
+      - 'scripts/setup-deployment-env.sh'
       - 'scripts/blue_green_deploy.sh'
       - '.github/workflows/deploy-staging.yml'
 
@@ -21,9 +22,38 @@ concurrency:
   group: deploy-staging
   cancel-in-progress: false
 
+# ── Secrets (#592) ───────────────────────────────────────────────────────────
+# Staging secrets are never committed, never written to disk in plaintext, and
+# never baked into compose/config files. They are resolved at deploy time from
+# the secrets manager and injected only into the process environment of the
+# step that needs them:
+#
+#   * GitHub Actions environment secrets (environment: staging) for CI values
+#     such as INDEXER_DATABASE_URL and SLACK_WEBHOOK_URL.
+#   * AWS Secrets Manager (secret id in STAGING_SECRETS_ID, JSON key/value
+#     document) for runtime secrets consumed by the staging host. The workflow
+#     authenticates with OIDC (role in AWS_DEPLOY_ROLE_ARN) — no long-lived
+#     access keys are stored in GitHub.
+#
+# Rotation path (scriptable, see scripts/rotate-staging-secrets.sh):
+#   1. Generate the new value and store it in the secrets manager:
+#        aws secretsmanager put-secret-value \
+#          --secret-id "$STAGING_SECRETS_ID" \
+#          --secret-string "$(cat rotated.json)"
+#      or, for CI-only values, update the GitHub environment secret:
+#        gh secret set INDEXER_DATABASE_URL --env staging
+#   2. Re-run this workflow (workflow_dispatch) or push to `develop`; the new
+#      value is picked up on the next deploy — nothing is cached on disk.
+#   3. Verify with the smoke tests, then revoke the previous credential at the
+#      provider (database password, API key, etc.).
+#   4. Record the rotation in the staging runbook. No workflow file or config
+#      file needs to change for a rotation.
 env:
   CARGO_TERM_COLOR: always
   STELLAR_CLI_VERSION: "22.8.2"
+  # Non-secret identifier of the AWS Secrets Manager secret holding staging
+  # runtime secrets. The secret *value* is fetched at deploy time only.
+  STAGING_SECRETS_ID: "staging/deploy"
 
 jobs:
   deploy:
@@ -71,6 +101,15 @@ jobs:
           chmod +x scripts/check-db-migrations.sh
           ./scripts/check-db-migrations.sh
 
+      # ── Secrets manager auth (#592) ──────────────────────────────────────
+      # Short-lived OIDC credentials for AWS Secrets Manager; no static keys.
+      - name: Configure AWS credentials (OIDC)
+        if: ${{ vars.AWS_DEPLOY_ROLE_ARN != '' }}
+        uses: aws-actions/configure-aws-credentials@e3dd6a429d7300a6a4c196c6e90e33f7e3bf821e # v4.3.2
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION || 'us-east-1' }}
+
       # ── Blue-green / canary deployment ───────────────────────────────────
       # Closes #598: deploy the new release to a parallel (inactive) target,
       # shift a small percentage of traffic to it, run health checks, and
@@ -80,6 +119,10 @@ jobs:
         id: deploy
         env:
           STELLAR_NETWORK_PASSPHRASE: "Test SDF Network ; September 2015"
+          # Secrets are injected into the step environment only — never written
+          # to a file, never echoed, never uploaded as an artifact.
+          INDEXER_DATABASE_URL: ${{ secrets.INDEXER_DATABASE_URL }}
+          STAGING_SECRETS_ID: ${{ env.STAGING_SECRETS_ID }}
           CANARY_PERCENT: "10"
           HEALTH_CHECK_URL: ${{ vars.STAGING_HEALTH_CHECK_URL }}
           HEALTH_CHECK_RETRIES: "10"
@@ -127,7 +170,6 @@ jobs:
         run: |
           chmod +x scripts/blue_green_deploy.sh
           ./scripts/blue_green_deploy.sh promote
-======
 
       # ── Smoke Tests ──────────────────────────────────────────────────────
       # Closes #262: run smoke_test_staging.sh after deploy and fail the
@@ -180,13 +222,16 @@ jobs:
           fi
           echo "::error::Staging canary/smoke tests failed. Traffic has been reverted to the previous target."
 
-      - name: Upload staging env file
+      # ── Artifacts (#592) ─────────────────────────────────────────────────
+      # Only non-secret outputs are uploaded. `.env.staging` is intentionally
+      # NOT uploaded: secrets come from the secrets manager at deploy time and
+      # must never be persisted to disk or attached to a workflow run.
+      - name: Upload staging deployment artifacts
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: staging-deployment-${{ github.run_id }}
           path: |
-            .env.staging
             config/staging.toml
             smoke-test-output.txt
             canary-health-output.txt
@@ -250,3 +295,7 @@ jobs:
           else
             echo "❌ Staging deploy, canary health check, or smoke tests failed — traffic reverted; see logs above"
           fi
+          echo "Secrets were sourced from the secrets manager (GitHub environment"
+          echo "'staging' + AWS Secrets Manager '${{ env.STAGING_SECRETS_ID }}')."
+          echo "To rotate, run scripts/rotate-staging-secrets.sh — see the header"
+          echo "comments of this workflow for the full rotation path."

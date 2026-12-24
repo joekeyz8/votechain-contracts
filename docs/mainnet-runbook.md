@@ -224,141 +224,162 @@ and rollback procedures for each failure mode.
 Production containers (`backend`, `indexer`) log structured JSON to stdout. Local `json-file`
 rotation (`docker-compose.yml`, 100MB × 5 files per service) bounds host disk usage, but mainnet
 deployments must also ship logs to a centralised backend (Loki or CloudWatch Logs) with **30-day
-retention**. See [docs/logging.md](logging.md) for driver configuration and retention setup.
+retention**.
+
+> **See the consolidated observability guide:** [docs/observability.md](observability.md) — it is
+> the single source of truth for log driver configuration, retention, metrics, dashboards, and
+> alert routing. The notes below are a quick reference only.
+
+---
+
+## Incident Response
+
+Use this section when a mainnet deployment or a running mainnet service misbehaves. Work through
+**Detect → Mitigate → Rollback** in order; do not skip straight to rollback before the incident
+is understood and the status has been communicated.
+
+### 1. Detect
+
+Confirm the incident from at least one independent signal before paging:
+
+| Source | What to check |
+|--------|---------------|
+| **Prometheus alerts** | Rules live in [`infra/prometheus/alerts.yml`](../infra/prometheus/alerts.yml). Check the Alertmanager UI or `curl -s localhost:9093/api/v2/alerts`. |
+| **Health probes** | `GET /live` (process liveness) and `GET /ready` (dependency readiness — DB, RPC). A failing `/ready` with a passing `/live` means a dependency is down, not the process. |
+| **Grafana dashboards** | [VoteChain Backend dashboard](http://localhost:3002/d/votechain-backend) — error rate, request latency, indexer lag. |
+| **Logs** | Structured JSON on stdout; query the centralised backend (Loki / CloudWatch Logs) for `level=error` and the affected service name. |
+| **On-chain state** | [Stellar Expert](https://stellar.expert) — contract events, transaction failures, admin calls. |
+
+Record the first detection time, the alert name, and the affected contract IDs / service names in
+the incident channel.
+
+### 2. Mitigate
+
+Stop the bleeding before fixing the root cause:
+
+1. **Pause the governance contract** (blocks all state-changing operations while leaving reads
+   intact):
+   ```bash
+   stellar contract invoke \
+     --id "$GOVERNANCE_CONTRACT_ID" \
+     --source "$ADMIN_SECRET_KEY" \
+     --network mainnet \
+     -- pause --admin "$ADMIN_ADDRESS"
+   ```
+   Verify with a read call (`is_paused` / `get_config`) and note the ledger number in the
+   incident channel. Unpausing is the same call with `unpause`.
+2. **Disable affected services** — scale down or stop the unhealthy component so it cannot write
+   bad state:
+   ```bash
+   docker compose stop backend indexer   # or: systemctl stop votechain-indexer
+   ```
+3. **Communicate status** — post an initial update in the incident channel within 15 minutes of
+   detection: what is affected, what has been paused/stopped, and the next update time. Update
+   the public status page if user-facing behaviour is degraded.
+4. **Preserve evidence** — capture logs and metrics snapshots before restarting anything.
+
+### 3. Rollback
+
+If mitigation is not sufficient, follow the [Rollback](#rollback) procedure below. Rollback is
+only appropriate when a **newly deployed** version is the cause; for admin-key compromise use
+[docs/admin-key-rotation-runbook.md](admin-key-rotation-runbook.md) instead.
+
+---
+
+## On-call Contacts and Escalation
+
+| Role | Who | Contact | Escalation timeout |
+|------|-----|---------|--------------------|
+| **Primary on-call** | Rotating engineer (see PagerDuty schedule) | PagerDuty → `votechain-mainnet` service | Acknowledge within **5 min** |
+| **Secondary on-call** | Rotating engineer (backup) | PagerDuty auto-escalation | Escalated automatically after **5 min** unacknowledged |
+| **Release engineer** | Owner of the current release | `#votechain-releases` Slack channel | Escalate after **15 min** without mitigation |
+| **Security lead** | Security team lead | PagerDuty → `votechain-security` service | Escalate immediately on suspected key compromise or unauthorised admin call |
+
+**Paging channel:** PagerDuty service `votechain-mainnet` (primary/secondary) and
+`votechain-security` (security). All incident discussion happens in the `#votechain-incidents`
+Slack channel; the PagerDuty incident is the system of record for timeline and postmortem.
+
+**Escalation rules:**
+
+- No acknowledgement within 5 minutes → PagerDuty escalates to the secondary on-call.
+- No mitigation within 15 minutes → page the release engineer.
+- Any suspected key compromise, unauthorised admin call, or contract drain → page the security
+  lead **immediately**, in parallel with the primary on-call.
+- After resolution, open a postmortem within 48 hours and link it from the incident record.
 
 ---
 
 ## Rollback
 
-> **Related:** [`scripts/rollback.sh`](../scripts/rollback.sh), [`scripts/deploy_mainnet.sh`](../scripts/deploy_mainnet.sh), [`config/mainnet.toml`](../config/mainnet.toml)
+There is no on-chain contract rollback. Once deployed, a contract is immutable. Rollback means
+**re-pointing the deployment at the last known-good release** using the tested rollback script
+introduced in #597.
 
-Soroban contracts are immutable once deployed, so a rollback does **not** mutate the
-contract that is already on-chain. Instead, `scripts/rollback.sh` restores the
-**previous contract version** by:
+### Tested rollback script
 
-1. Re-deploying the previously released WASM (identified by its SHA-256 hash) as a new
-   contract instance, or re-pointing to the still-live previous contract ID when it was
-   never removed.
-2. Restoring the matching `config/mainnet.toml` (contract IDs + WASM hashes) from the
-   last known-good release.
-3. Verifying the restored contract responds to smoke checks (`total_supply`, admin
-   address, version) before declaring the rollback complete.
+The rollback path is [`scripts/rollback_mainnet.sh`](../scripts/rollback_mainnet.sh). It is
+exercised in CI against staging on every release, so it is the only supported rollback
+mechanism — do not hand-edit contract addresses during an incident.
 
-### When to roll back
+**Preconditions:**
 
-Roll back when a mainnet deployment is confirmed to be faulty and cannot be fixed
-forward quickly. Typical triggers:
+- The previous release's contract addresses and WASM hashes are recorded in the GitHub Release
+  for that version (see [Step 8](#8-verify-the-github-release)).
+- `MAINNET_SECRET_KEY` and `MAINNET_ADMIN_ADDRESS` are available in your shell (never commit
+  them).
+- The governance contract is paused (see [Mitigate](#2-mitigate)) so no writes land mid-rollback.
+- You have confirmed with the release engineer that rollback — not forward-fix — is the chosen
+  path.
 
-| Trigger | Example |
-|---------|---------|
-| Broken contract logic | Governance proposals cannot be created or finalised |
-| Failed smoke test after deploy | `total_supply` call reverts or returns unexpected values |
-| Incorrect admin / config | Admin address or contract ID in `config/mainnet.toml` is wrong |
-| Security incident | Vulnerability discovered in the just-deployed WASM |
-| Indexer/backend incompatibility | New contract events break the indexer with no fast fix |
+**Required environment variables:**
 
-**Do not roll back** for a transient RPC outage, a lagging indexer (see
-[Indexer Lag](#indexer-lag)), or a cosmetic UI bug — those are handled by restarting
-services or shipping a forward fix.
+| Variable | Description |
+|----------|-------------|
+| `STELLAR_SECRET_KEY` | Deployer/admin secret key for mainnet |
+| `STELLAR_ADMIN_ADDRESS` | Admin address for the governance contract |
+| `ROLLBACK_TARGET_VERSION` | Version tag to roll back to (e.g. `v1.2.2`) |
 
-### Prerequisites
-
-| Check | Command / Location |
-|-------|--------------------|
-| Previous release WASM available | GitHub Release assets for the last good `v*.*.*` tag |
-| Previous `config/mainnet.toml` known | `git log -- config/mainnet.toml` |
-| Deployer key funded | `MAINNET_SECRET_KEY` / `STELLAR_SECRET_KEY` has XLM for fees |
-| Admin key available | `MAINNET_ADMIN_ADDRESS` / `STELLAR_ADMIN_ADDRESS` |
-| Incident acknowledged | Notify on-call and record the rollback in the incident channel |
-
-> **Testnet first:** Before running a rollback on mainnet, rehearse the exact same
-> command against testnet (see [Testing the rollback on testnet](#testing-the-rollback-on-testnet)).
-> The procedure below is validated on testnet before every mainnet use.
-
-### How to run the rollback
-
-#### 1. Dry-run (no transactions sent)
+**Invocation:**
 
 ```bash
-# Identify the target version to restore (the last known-good release)
-PREV_TAG=v1.2.2
-
+# 1. Dry-run first — prints the target addresses and the config diff, changes nothing
 STELLAR_SECRET_KEY=$KEY \
 STELLAR_ADMIN_ADDRESS=$ADMIN \
-./scripts/rollback.sh --network mainnet --to-tag "$PREV_TAG" --dry-run
-```
+ROLLBACK_TARGET_VERSION=v1.2.2 \
+./scripts/rollback_mainnet.sh --mainnet --dry-run
 
-The dry-run prints the WASM hash it will deploy, the contract IDs it will restore in
-`config/mainnet.toml`, and the smoke checks it will run. Review the output carefully.
-
-#### 2. Real rollback (requires interactive confirmation)
-
-```bash
+# 2. Real rollback (requires interactive confirmation)
 STELLAR_SECRET_KEY=$KEY \
 STELLAR_ADMIN_ADDRESS=$ADMIN \
-./scripts/rollback.sh --network mainnet --to-tag "$PREV_TAG"
+ROLLBACK_TARGET_VERSION=v1.2.2 \
+./scripts/rollback_mainnet.sh --mainnet
 ```
 
-The script will:
-- Download the previous release WASM (or use a local `--wasm` path).
-- Deploy it and capture the new contract ID.
-- Update `config/mainnet.toml` with the restored contract IDs and WASM hashes.
-- Run smoke checks against the restored contract.
+The script:
 
-#### 3. Restore `config/mainnet.toml` and contract IDs
+1. Resolves the target release's contract addresses from the GitHub Release metadata.
+2. Rewrites `config/mainnet.toml` and `.env.mainnet` to point at the target addresses.
+3. Restarts `backend` and `indexer` so they pick up the new configuration.
+4. Verifies the contracts are reachable via `total_supply` / `get_config` reads.
 
-If the script cannot update the config (e.g., running in a restricted environment),
-restore it manually from the last good release:
+**Post-rollback verification:**
 
-```bash
-git checkout "$PREV_TAG" -- config/mainnet.toml
-git commit -m "chore: rollback mainnet config to $PREV_TAG [skip ci]"
-git push origin main
-```
+- [ ] `config/mainnet.toml` contains the target version's token and governance contract IDs
+      (`git diff config/mainnet.toml` shows only the expected address changes).
+- [ ] `.env.mainnet` contains the matching `TOKEN_CONTRACT_ID` / `GOVERNANCE_CONTRACT_ID`.
+- [ ] `GET /ready` returns 200 and the indexer lag metric is below 60s.
+- [ ] Unpause the governance contract if the rollback target should accept writes.
+- [ ] Commit the config change with `chore: rollback mainnet to vX.Y.Z [skip ci]` and post the
+      outcome in the incident channel.
 
-Confirm the restored values match the previous release:
-
-```bash
-grep -E 'token_contract_id|governance_contract_id|wasm_hash' config/mainnet.toml
-```
-
-#### 4. Verify the rollback
-
-- [ ] `config/mainnet.toml` points to the restored contract IDs and WASM hashes
-- [ ] Smoke test passes: `total_supply` returns the expected value
-- [ ] Admin address on the restored contract matches `MAINNET_ADMIN_ADDRESS`
-- [ ] Indexer has caught up and the dashboard shows correct proposal states
-- [ ] A GitHub Release / incident note records the rollback and the restored tag
-
-### Testing the rollback on testnet
-
-Every rollback procedure must be rehearsed on testnet before being used on mainnet:
-
-```bash
-# Deploy a known-good version to testnet, then a newer one
-./scripts/deploy_mainnet.sh --testnet
-
-# Rehearse the rollback to the previous testnet version
-STELLAR_SECRET_KEY=$STAGING_KEY \
-STELLAR_ADMIN_ADDRESS=$STAGING_ADMIN \
-./scripts/rollback.sh --network testnet --to-tag "$PREV_TAG" --dry-run
-
-STELLAR_SECRET_KEY=$STAGING_KEY \
-STELLAR_ADMIN_ADDRESS=$STAGING_ADMIN \
-./scripts/rollback.sh --network testnet --to-tag "$PREV_TAG"
-```
-
-Record the testnet rehearsal result (date, tags, contract IDs) in the release notes or
-incident ticket before proceeding to mainnet.
-
-### Fallback mitigations
-
-If a full rollback is not possible (e.g., the previous WASM is unavailable), use these
-mitigations:
+**Other mitigation options** (when rollback is not appropriate):
 
 1. **Pause the contract** — Call `pause(admin)` to block all state-changing operations.
-2. **Deploy a new version** — Push a new version tag to trigger a new deployment.
-3. **Update config** — Point `config/mainnet.toml` to the new contract addresses.
+2. **Deploy a new version** — Push a new version tag to trigger a new deployment via
+   [`scripts/deploy_mainnet.sh`](../scripts/deploy_mainnet.sh) / the
+   [deploy-mainnet workflow](../.github/workflows/deploy-mainnet.yml).
+3. **Rotate the admin key** — If the admin key is suspected compromised, follow
+   [docs/admin-key-rotation-runbook.md](admin-key-rotation-runbook.md).
 
 ---
 
