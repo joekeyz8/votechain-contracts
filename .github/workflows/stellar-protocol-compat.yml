@@ -84,6 +84,26 @@ jobs:
           echo ""
           echo "Protocol Compatibility: PASS"
 
+  # ── Verify docs/compatibility.md is up to date (#672) ───────────────────
+  compat-matrix-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify compatibility matrix is not stale
+        run: |
+          chmod +x scripts/update-compat-matrix.sh
+          ./scripts/update-compat-matrix.sh --check
+
+      - name: Fail if docs/compatibility.md was not regenerated
+        run: |
+          if ! git diff --quiet -- docs/compatibility.md; then
+            echo "::error::docs/compatibility.md is stale. Run scripts/update-compat-matrix.sh and commit the result."
+            git diff -- docs/compatibility.md
+            exit 1
+          fi
+          echo "✓ docs/compatibility.md is up to date"
+
   # ── Weekly testnet smoke test + compatibility matrix update (#273) ──────
   weekly-testnet-smoke:
     # Only runs on the weekly schedule, not on every push/PR
