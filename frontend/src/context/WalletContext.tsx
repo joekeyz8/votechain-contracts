@@ -46,6 +46,14 @@ export interface WalletContextValue {
   connecting: boolean;
   /** Last connection error message, or null */
   error: string | null;
+  /** Delegate the connected address has delegated its vote to, or null */
+  delegatedTo: string | null;
+  /** True when the connected address has an active delegation */
+  isDelegated: boolean;
+  /** True while delegation state is being fetched */
+  delegationLoading: boolean;
+  /** Last delegation lookup error message, or null */
+  delegationError: string | null;
   /** Configured contract admin public key, or null when unset */
   adminAddress: string | null;
   /** True when the connected wallet matches the configured admin address */
@@ -54,6 +62,26 @@ export interface WalletContextValue {
   connect: () => Promise<void>;
   /** Clear wallet state (no on-chain action needed for Freighter) */
   disconnect: () => void;
+  /** Re-read the delegation state for the connected address */
+  refreshDelegation: () => Promise<void>;
+  /** Record a delegation target after a successful set_delegation call */
+  setDelegatedTo: (delegate: string | null) => void;
+}
+
+/**
+ * Reads the current delegation target for `address` from the contract.
+ * Returns null when the voter has not delegated.
+ */
+export type DelegationFetcher = (address: string) => Promise<string | null>;
+
+let delegationFetcher: DelegationFetcher | null = null;
+
+/**
+ * Register the on-chain delegation reader used by WalletProvider.
+ * Called once at app bootstrap with the contract client.
+ */
+export function setDelegationFetcher(fetcher: DelegationFetcher | null): void {
+  delegationFetcher = fetcher;
 }
 
 /**
@@ -94,6 +122,9 @@ export function WalletProvider({ children }: { children: React.ReactNode }) {
   const [connected, setConnected] = useState(false);
   const [connecting, setConnecting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [delegatedTo, setDelegatedToState] = useState<string | null>(null);
+  const [delegationLoading, setDelegationLoading] = useState(false);
+  const [delegationError, setDelegationError] = useState<string | null>(null);
   const [adminAddress, setAdminAddress] = useState<string | null>(() =>
     getConfiguredAdminAddress(),
   );
@@ -150,7 +181,43 @@ export function WalletProvider({ children }: { children: React.ReactNode }) {
     setNetwork(null);
     setConnected(false);
     setError(null);
+    setDelegatedToState(null);
+    setDelegationError(null);
   }, []);
+
+  const refreshDelegation = useCallback(async () => {
+    if (!address || !delegationFetcher) {
+      setDelegatedToState(null);
+      return;
+    }
+    setDelegationLoading(true);
+    setDelegationError(null);
+    try {
+      const delegate = await delegationFetcher(address);
+      setDelegatedToState(delegate ?? null);
+    } catch (e: unknown) {
+      setDelegationError(
+        (e as { message?: string })?.message ?? 'Failed to read delegation state.',
+      );
+    } finally {
+      setDelegationLoading(false);
+    }
+  }, [address]);
+
+  const setDelegatedTo = useCallback((delegate: string | null) => {
+    setDelegatedToState(delegate);
+    setDelegationError(null);
+  }, []);
+
+  // Keep delegation state in sync with the connected address
+  useEffect(() => {
+    if (!address) {
+      setDelegatedToState(null);
+      setDelegationError(null);
+      return;
+    }
+    void refreshDelegation();
+  }, [address, refreshDelegation]);
 
   const isAdmin =
     connected &&
@@ -164,10 +231,16 @@ export function WalletProvider({ children }: { children: React.ReactNode }) {
     connected,
     connecting,
     error,
+    delegatedTo,
+    isDelegated: delegatedTo !== null,
+    delegationLoading,
+    delegationError,
     adminAddress,
     isAdmin,
     connect,
     disconnect,
+    refreshDelegation,
+    setDelegatedTo,
   };
 
   return (

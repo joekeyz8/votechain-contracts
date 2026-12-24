@@ -13,6 +13,7 @@ Thank you for contributing! VoteChain is an open-source governance protocol buil
 - [Branching Strategy](#branching-strategy)
 - [Commit Messages](#commit-messages)
 - [Development Workflow](#development-workflow)
+  - [Observability and logging](#observability-and-logging)
   - [Running Tests by Area](#running-tests-by-area)
 - [Architecture Decision Records](#architecture-decision-records)
 - [Pull Request Process](#pull-request-process)
@@ -463,6 +464,17 @@ Every contribution to the contract crates must follow these invariants or the CI
 - Every new public function requires at least one test in `test.rs`.
 - `cargo fmt --check` and `cargo clippy -- -D warnings` must pass cleanly.
 - `cargo audit` must report zero advisories.
+
+### Observability and logging
+
+When adding or changing logging, metrics, or tracing, follow the consolidated
+guide in [`docs/observability.md`](docs/observability.md). It covers:
+
+- **Log formats** — structured log fields and levels used across services.
+- **Metric names** — the canonical metric names and labels to emit.
+- **Traces** — span naming and propagation conventions.
+- **Request-id correlation** — a worked example of correlating a single
+  request id across services.
 
 ---
 
