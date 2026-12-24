@@ -12,9 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import React from "react";
+import React, { useCallback, useMemo } from "react";
 import { useTranslation } from "react-i18next";
-import { useNavigate } from "react-router-dom";
+import { useNavigate, useSearchParams } from "react-router-dom";
+import TagFilter from "../components/TagFilter";
+
+const TAGS_QUERY_PARAM = "tags";
 
 export interface ProposalListItem {
   id: string;
@@ -25,17 +28,71 @@ export interface ProposalListProps {
   proposals?: ProposalListItem[];
 }
 
+function parseTags(raw: string | null): string[] {
+  if (!raw) {
+    return [];
+  }
+  return raw
+    .split(",")
+    .map((tag) => tag.trim())
+    .filter((tag) => tag.length > 0);
+}
+
 export default function ProposalList({ proposals = [] }: ProposalListProps) {
   const { t } = useTranslation();
   const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
 
-  const handleClone = (proposalId: string) => {
-    navigate(`/proposals/create?cloneFrom=${encodeURIComponent(proposalId)}`);
-  };
+  const handleClone = useCallback(
+    (proposalId: string) => {
+      navigate(`/proposals/create?cloneFrom=${encodeURIComponent(proposalId)}`);
+    },
+    [navigate]
+  );
+
+  const selectedTags = useMemo(
+    () => parseTags(searchParams.get(TAGS_QUERY_PARAM)),
+    [searchParams]
+  );
+
+  const handleTagsChange = useCallback(
+    (tags: string[]) => {
+      setSearchParams(
+        (prev) => {
+          const next = new URLSearchParams(prev);
+          const cleaned = tags.map((tag) => tag.trim()).filter(Boolean);
+          if (cleaned.length > 0) {
+            next.set(TAGS_QUERY_PARAM, cleaned.join(","));
+          } else {
+            next.delete(TAGS_QUERY_PARAM);
+          }
+          return next;
+        },
+        { replace: true }
+      );
+    },
+    [setSearchParams]
+  );
+
+  const handleClearAll = useCallback(() => {
+    setSearchParams(
+      (prev) => {
+        const next = new URLSearchParams(prev);
+        next.delete(TAGS_QUERY_PARAM);
+        return next;
+      },
+      { replace: true }
+    );
+  }, [setSearchParams]);
 
   return (
     <div>
-      <div>{t("proposal.listTitle")}</div>
+      <h1>{t("proposal.listTitle")}</h1>
+      <TagFilter
+        selectedTags={selectedTags}
+        onChange={handleTagsChange}
+        onClearAll={handleClearAll}
+      />
       {proposals.length > 0 && (
         <ul>
           {proposals.map((proposal) => (
