@@ -8,6 +8,8 @@ services:
       UPSTREAM_URL: ${STELLAR_RPC_URL}
     ports:
       - "8080:8080"
+    mem_limit: 256m
+    cpus: 0.25
     networks:
       - proxy-net
   backend:
@@ -16,6 +18,8 @@ services:
       # Non-secret config only. Secret values are injected at runtime from the
       # secrets manager and must not be written to disk in plaintext.
       STELLAR_RPC_URL: http://rpc-proxy:8080
+    mem_limit: 1g
+    cpus: 1.0
     networks:
       - backend-net
       - proxy-net
