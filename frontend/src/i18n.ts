@@ -20,6 +20,59 @@ const supportedLanguage = typeof navigator !== "undefined" && navigator.language
   ? "en"
   : "en";
 
+const governanceCalendar = {
+  title: "Governance Calendar",
+  subtitle: "Plan around proposal deadlines, voting windows, and parameter-change activations.",
+  timeZone: {
+    label: "Time zone",
+    select: "Select time zone",
+    local: "Local time",
+    utc: "UTC"
+  },
+  filters: {
+    status: {
+      label: "Proposal status",
+      all: "All statuses",
+      draft: "Draft",
+      active: "Active",
+      passed: "Passed",
+      rejected: "Rejected",
+      executed: "Executed",
+      expired: "Expired"
+    },
+    eventType: {
+      label: "Event type",
+      all: "All event types",
+      proposalCreated: "Proposal created",
+      votingStart: "Voting start",
+      votingEnd: "Voting end",
+      parameterActivation: "Parameter activation"
+    }
+  },
+  eventTypes: {
+    proposalCreated: "Proposal created",
+    votingStart: "Voting start",
+    votingEnd: "Voting end",
+    parameterActivation: "Parameter activation"
+  },
+  views: {
+    upcoming: "Upcoming",
+    past: "Past"
+  },
+  event: {
+    viewProposal: "View proposal details",
+    noProposal: "No linked proposal"
+  },
+  empty: {
+    title: "No governance events",
+    description: "There are no governance events matching the selected filters.",
+    upcoming: "No upcoming governance events.",
+    past: "No past governance events."
+  },
+  loading: "Loading governance events…",
+  error: "Unable to load governance events. Please try again."
+};
+
 const extraTranslations = {
   parameterDiff: {
     heading: "What this proposal changes",
@@ -73,6 +126,7 @@ const extraTranslations = {
 const mergedEn = {
   ...en,
   ...extraTranslations,
+  governanceCalendar,
   parameterDiff: { ...(en as Record<string, unknown>).parameterDiff, ...extraTranslations.parameterDiff },
   notifications: { ...(en as Record<string, unknown>).notifications, ...extraTranslations.notifications },
   onboardingTour: { ...(en as Record<string, unknown>).onboardingTour, ...extraTranslations.onboardingTour }
