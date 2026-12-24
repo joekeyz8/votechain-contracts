@@ -25,8 +25,11 @@ cd "$REPO_ROOT"
 DC="docker compose -f docker-compose.yml -f tests/indexer_e2e/docker-compose.test.yml"
 
 cleanup() {
+  local exit_code=$?
   echo "==> Tearing down Docker Compose services..."
+  # Cleanup must never mask the real failure exit code.
   $DC down --volumes --remove-orphans || true
+  return "$exit_code"
 }
 trap cleanup EXIT
 
@@ -37,8 +40,17 @@ echo "==> Waiting for services to be healthy..."
 $DC up --wait stellar-node postgres
 
 echo "==> Running indexer E2E tests (cargo test --ignored)..."
+set +e
 DATABASE_URL="postgres://votechain:votechain@localhost:5433/votechain_test" \
 STELLAR_RPC_URL="http://localhost:8000" \
 cargo test -p votechain-indexer -- --ignored test_proposal_lifecycle_events_indexed --nocapture
+TEST_EXIT_CODE=$?
+set -e
+
+if [ "$TEST_EXIT_CODE" -ne 0 ]; then
+  echo "==> ERROR: Indexer E2E tests FAILED (exit code ${TEST_EXIT_CODE})." >&2
+  echo "==> An indexer regression was detected; see the cargo test output above." >&2
+  exit "$TEST_EXIT_CODE"
+fi
 
 echo "==> Indexer E2E tests passed."

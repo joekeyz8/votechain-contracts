@@ -64,7 +64,7 @@ A full written transcript is included in the doc for accessibility.
 
 ### Setting up pre-commit hooks
 
-VoteChain uses [pre-commit](https://pre-commit.com/) to run secret scanning before every commit. This prevents accidental exposure of private keys, mnemonics, or API tokens.
+VoteChain uses [pre-commit](https://pre-commit.com/) to run formatting and secret-scanning checks before every commit. This prevents accidental exposure of private keys, mnemonics, or API tokens and keeps formatting consistent across contributors.
 
 Install the hooks once after cloning:
 
@@ -76,15 +76,15 @@ pip install pre-commit
 pre-commit install
 ```
 
-After installation, every `git commit` automatically runs `detect-secrets` and the private-key check against your staged changes. A failed check aborts the commit and prints which file triggered the alert.
+After installation, every `git commit` automatically runs the hooks defined in `.pre-commit-config.yaml` (including `detect-secrets` and the private-key check) against your staged changes. A failed check aborts the commit and prints which file triggered the alert.
 
 You can also run the hooks manually at any time:
 
 ```bash
-# Scan all tracked files
+# Run all hooks against every tracked file
 pre-commit run --all-files
 
-# Scan only staged changes
+# Run hooks against only staged changes
 pre-commit run
 ```
 
@@ -99,7 +99,7 @@ git add .secrets.baseline
 git commit -m "chore: update secrets baseline"
 ```
 
-> Secrets in CI are also scanned by the `secret-scan` job in `.github/workflows/ci.yml` using [gitleaks](https://github.com/gitleaks/gitleaks-action). Both the local hook and the CI job must pass for a PR to be mergeable.
+> **CI enforcement:** The `pre-commit` job in `.github/workflows/ci.yml` runs `pre-commit run --all-files` on every pull request, so the same hooks are enforced even if you skip the local hook. A failing hook fails the job and blocks merge. Secrets are additionally scanned by the `secret-scan` job using [gitleaks](https://github.com/gitleaks/gitleaks-action). Both the local hook and the CI jobs must pass for a PR to be mergeable.
 
 ---
 
@@ -187,6 +187,7 @@ The following CI jobs must pass before a PR can be merged:
 - `fmt-check` — formatting check (`make fmt-check`)
 - `lint` — Clippy warnings-as-errors (`make lint`)
 - `audit` — dependency vulnerability scan (`cargo audit`)
+- `pre-commit` — runs all pre-commit hooks on all files (`pre-commit run --all-files`)
 
 ### Configuring branch protection (maintainers only)
 
@@ -201,7 +202,7 @@ To apply or update these rules on GitHub:
      - ✅ **Dismiss stale pull request approvals when new commits are pushed**
    - ✅ **Require status checks to pass before merging**
      - ✅ **Require branches to be up to date before merging**
-     - Add the status checks: `test`, `security-regression`, `fmt-check`, `lint`, `audit`
+     - Add the status checks: `test`, `security-regression`, `fmt-check`, `lint`, `audit`, `pre-commit`
    - ✅ **Do not allow bypassing the above settings**
    - ❌ Leave **Allow force pushes** unchecked
    - ❌ Leave **Allow deletions** unchecked
@@ -606,6 +607,7 @@ A CI check warns when a PR adds a new function larger than 50 lines to `contract
 ### PR checklist
 
 - [ ] `make fmt` run locally
+- [ ] `pre-commit run --all-files` passes (hooks installed via `pre-commit install`)
 - [ ] `make test` passes
 - [ ] `make lint` passes
 - [ ] `cargo test security_regression_tests` passes

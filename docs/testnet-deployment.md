@@ -342,9 +342,100 @@ All events (votes, proposals, finalisations) are visible in the contract's event
 
 ---
 
+## Step 8: Roll Back a Deployment (Testnet)
+
+`scripts/deploy.sh` deploys new WASM and records the contract IDs and WASM hashes in
+`.env.<network>` plus a timestamped backup (`.env.<network>.bak.<timestamp>`). If a new
+deployment is broken, `scripts/rollback.sh` restores the previous contract IDs, WASM
+hashes and config from that backup.
+
+> Always test the rollback flow on testnet before relying on it for mainnet.
+
+### When to roll back
+
+- A newly deployed contract fails the smoke test (e.g. `initialize` or `get_state` errors).
+- A regression is found in the new WASM after deployment.
+- The `.env.<network>` file was overwritten with incorrect contract IDs.
+
+### How to test the rollback on testnet
+
+1. **Deploy version 1** and record the IDs:
+
+   ```bash
+   NETWORK=testnet ./scripts/deploy.sh
+   set -a; source .env.testnet; set +a
+   echo "v1 TOKEN=$TOKEN_CONTRACT_ID GOVERNANCE=$GOVERNANCE_CONTRACT_ID"
+   ```
+
+2. **Deploy version 2** (a second build/deploy). This creates a backup of the v1 env file:
+
+   ```bash
+   NETWORK=testnet ./scripts/deploy.sh
+   set -a; source .env.testnet; set +a
+   echo "v2 TOKEN=$TOKEN_CONTRACT_ID GOVERNANCE=$GOVERNANCE_CONTRACT_ID"
+   ```
+
+3. **Run the rollback script**:
+
+   ```bash
+   ./scripts/rollback.sh --network testnet
+   ```
+
+   Expected output (IDs abbreviated):
+
+   ```text
+   Rolling back testnet deployment...
+   Restoring from backup: .env.testnet.bak.<timestamp>
+   Restored TOKEN_CONTRACT_ID=CB...TOKEN_V1
+   Restored GOVERNANCE_CONTRACT_ID=CC...GOV_V1
+   Restored WASM hashes:
+     votechain_token: <hash_v1>
+     votechain_governance: <hash_v1>
+   Rollback complete. Verify with:
+     stellar contract invoke --id "$GOVERNANCE_CONTRACT_ID" --network testnet -- get_state
+   ```
+
+4. **Verify the previous version is restored**:
+
+   ```bash
+   set -a; source .env.testnet; set +a
+   # Contract IDs should match the v1 values recorded in step 1
+   echo "TOKEN=$TOKEN_CONTRACT_ID GOVERNANCE=$GOVERNANCE_CONTRACT_ID"
+
+   # Confirm the contracts are live and in the expected state
+   stellar contract invoke --id "$TOKEN_CONTRACT_ID" --network testnet -- total_supply
+   stellar contract invoke --id "$GOVERNANCE_CONTRACT_ID" --network testnet -- get_state
+   ```
+
+   Expected: the IDs equal the v1 IDs, `total_supply` returns the v1 supply, and
+   `get_state` returns `"Ready"`.
+
+5. **Confirm the WASM hash** matches the v1 build:
+
+   ```bash
+   stellar contract info --id "$GOVERNANCE_CONTRACT_ID" --network testnet
+   ```
+
+   The reported WASM hash should match the `votechain_governance` hash printed by
+   `rollback.sh` (and the v1 build).
+
+### Rollback options
+
+| Flag | Description |
+|------|-------------|
+| `--network <name>` | Network to roll back (`testnet`, `mainnet`, …). Required. |
+| `--backup <file>` | Restore from a specific backup file instead of the latest. |
+| `--dry-run` | Print what would be restored without modifying files. |
+
+> If no backup exists, `rollback.sh` exits non-zero and leaves `.env.<network>` untouched.
+> Keep backups in a safe location; they contain the contract IDs needed to recover.
+
+---
+
 ## Troubleshooting
 
 ### `insufficient balance` on deploy
+=======
 
 Your account needs XLM. Re-run Friendbot:
 

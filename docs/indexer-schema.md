@@ -333,6 +333,46 @@ in the same pull request.
 
 ---
 
+## Backup, Restore, and Point-in-Time Recovery
+
+The indexer database is backed up on a schedule with `pg_dump` and restored
+backups are validated by an automated restore test. See the
+[PostgreSQL backup and restore runbook](runbooks/postgres-backup-restore.md)
+for the backup retention policy, the restore test procedure, and the
+point-in-time recovery (PITR) steps.
+
+### Validating a restored backup
+
+After restoring a backup (or recovering to a point in time), confirm that the
+schema is complete before pointing the indexer at the database. The following
+must be present:
+
+| Object | Expected after restore |
+|--------|------------------------|
+| `indexer_cursor` | Table exists with one row per monitored contract; `last_ledger` values are non-decreasing and no greater than the ledger the backup was taken at |
+| `contract_events` | Table exists and contains the ingested events; the unique index `uq_events_dedupe` is present |
+| `proposals` | Table exists with the `search_vector` generated column and the `proposals_search_idx` GIN index |
+| `_sqlx_migrations` | Table exists and every migration listed in [Migration History](#migration-history) is recorded as applied |
+
+A quick sanity check:
+
+```sql
+-- All expected tables and indexes should be listed
+SELECT tablename FROM pg_tables WHERE schemaname = 'public' ORDER BY tablename;
+
+-- Confirm the de-duplication index survived the restore
+SELECT indexname FROM pg_indexes
+WHERE tablename = 'contract_events' AND indexname = 'uq_events_dedupe';
+
+-- Confirm migrations were applied
+SELECT version, description, success FROM _sqlx_migrations ORDER BY version;
+```
+
+If `_sqlx_migrations` is missing or incomplete, run the indexer's sqlx
+migrations against the restored database before starting the indexer.
+
+---
+
 ## Related Documentation
 
 - [`indexer/migrations/README.md`](../indexer/migrations/README.md) — how sqlx migrations work in this project
@@ -340,3 +380,4 @@ in the same pull request.
 - [`indexer/README.md`](../indexer/README.md) — indexer service overview
 - [`docs/api-reference.md`](api-reference.md) — REST endpoints that query this schema
 - [`docs/adr/ADR-014-postgresql-storage-backend.md`](adr/ADR-014-postgresql-storage-backend.md) — decision record for choosing PostgreSQL
+- [`docs/runbooks/postgres-backup-restore.md`](runbooks/postgres-backup-restore.md) — backup retention policy, restore test, and point-in-time recovery runbook
