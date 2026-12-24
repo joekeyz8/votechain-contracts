@@ -68,6 +68,19 @@ use storage::{
     set_pending_pause,
 };
 
+// ---------------------------------------------------------------------------
+// Proposal creation limits — SOURCE OF TRUTH for the frontend (#683 / #326).
+//
+// The frontend `CreateProposalForm` mirrors these values in its client-side
+// validation. Any change here MUST be reflected in the frontend constants
+// (see `frontend/src/constants/proposalLimits.ts` or equivalent) so users get
+// immediate feedback instead of a failed transaction.
+//
+//   - title:       1..=MAX_TITLE_LEN bytes, printable UTF-8 only (no C0/DEL)
+//   - description: 1..=MAX_DESC_LEN bytes, printable UTF-8 only (no C0/DEL)
+//   - quorum:      > 0 and <= total token supply at creation time
+//   - duration:    > 0 and within [min_duration, max_duration] from `get_config`
+// ---------------------------------------------------------------------------
 const MAX_TITLE_LEN: u32 = 128;
 const MAX_DESC_LEN: u32 = 1024;
 // Maximum number of voters allowed in a single get_votes batch call.
@@ -80,6 +93,9 @@ const MAX_COMMENT_HASH_LEN: u32 = 64;
 /// Configurable at `initialize` via `min_quorum_bps`; this is the default
 /// when no value is supplied (i.e. when `min_quorum_bps == 0`).
 pub const MIN_QUORUM_BPS: u32 = 10;
+/// Maximum timelock duration in seconds (30 days). Mirrored by the frontend
+/// when validating timelock-related inputs.
+pub const MAX_TIMELOCK_DURATION: u64 = 2_592_000;
 
 fn quorum_is_met(total_votes: i128, quorum: i128, votes_yes: i128, votes_no: i128) -> bool {
     total_votes >= quorum && votes_yes > votes_no
@@ -256,12 +272,22 @@ impl GovernanceContract {
     /// # Returns
     /// The numeric ID assigned to the new proposal.
     ///
+    /// # Limits (source of truth for the frontend `CreateProposalForm`, #683)
+    /// - `title`: 1..=128 bytes (`MAX_TITLE_LEN`), printable UTF-8 only.
+    /// - `description`: 1..=1024 bytes (`MAX_DESC_LEN`), printable UTF-8 only.
+    /// - `quorum`: strictly positive and <= total token supply at creation time.
+    /// - `duration`: strictly positive and within `[min_duration, max_duration]`
+    ///   as returned by [`GovernanceContract::get_config`].
+    ///
     /// # Errors
     /// - [`ContractError::InvalidAddress`] if `proposer` is the zero address.
-    /// - [`ContractError::InvalidTitle`] if `title` is empty or exceeds 256 characters.
-    /// - [`ContractError::InvalidDescription`] if `description` is empty or exceeds 4096 characters.
+    /// - [`ContractError::InvalidTitle`] if `title` is empty, exceeds `MAX_TITLE_LEN` (128) bytes,
+    ///   or contains non-printable bytes.
+    /// - [`ContractError::InvalidDescription`] if `description` is empty, exceeds `MAX_DESC_LEN` (1024) bytes,
+    ///   or contains non-printable bytes.
     /// - [`ContractError::InvalidQuorum`] if `quorum` is zero or negative.
     /// - [`ContractError::QuorumExceedsSupply`] if `quorum` exceeds the total token supply.
+    /// - [`ContractError::InvalidDuration`] if `duration` is zero.
     /// - [`ContractError::InvalidDurationRange`] if `duration` is outside the configured [min_duration, max_duration] range.
     /// - [`ContractError::InsufficientBalance`] if proposer balance is below minimum.
     /// - [`ContractError::ProposalCooldown`] if proposer is within cooldown period.
@@ -606,14 +632,14 @@ impl GovernanceContract {
             }
         }
 
-        let token_client = token::Client::new(&env, &get_voting_token(&env)?);
+        let token_client = token::Client::new(env, &get_voting_token(env)?);
         // SEC-008 / SEC-011: resolve the voter's voting weight from the
         // per-proposal snapshot.  The snapshot is written on the first vote and
         // reused on every subsequent read, so the weight used in the tally is
         // always identical to the weight persisted for this voter.  A single
         // `balance()` call is made per voter per vote (cached in `own_weight`),
         // and the returned value is validated before it is used as weight.
-        let own_weight = Self::resolve_voter_weight(&env, &token_client, proposal_id, &voter)?;
+        let own_weight = Self::resolve_voter_weight(env, &token_client, proposal_id, &voter)?;
         if own_weight <= 0 {
             return Err(ContractError::NoVotingPower);
         }
@@ -1154,8 +1180,7 @@ impl GovernanceContract {
 
         // Cap a single extension so the timelock cannot be delayed indefinitely.
         // 30 days matches the maximum configurable timelock (`update_timelock`).
-        const MAX_TIMELOCK_EXTENSION: u64 = 2_592_000;
-        if additional_seconds > MAX_TIMELOCK_EXTENSION {
+        if additional_seconds > MAX_TIMELOCK_DURATION {
             return Err(ContractError::InvalidDurationRange);
         }
 
@@ -1650,8 +1675,7 @@ impl GovernanceContract {
             return Err(ContractError::NotAdmin);
         }
         // 30 days is the maximum timelock duration (matches max voting duration).
-        const MAX_TIMELOCK: u64 = 2_592_000;
-        if new_duration > MAX_TIMELOCK {
+        if new_duration > MAX_TIMELOCK_DURATION {
             return Err(ContractError::InvalidDurationRange);
         }
         let old_duration = get_timelock_duration(&env);

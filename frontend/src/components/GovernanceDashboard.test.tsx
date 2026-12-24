@@ -33,6 +33,16 @@ const MOCK_ANALYTICS = {
   computed_at: '2026-01-01T00:00:00.000Z',
 };
 
+// Range-aware response used when the time-range selector changes.
+const MOCK_ANALYTICS_90D = {
+  ...MOCK_ANALYTICS,
+  participation_rate: { '1': 0.4, '2': 0.65, '3': 0.9 },
+  pass_rate: 0.75,
+  avg_quorum_fill_rate: 0.9,
+  voter_retention: ['GABC...1234', 'GDEF...5678'],
+  computed_at: '2026-01-02T00:00:00.000Z',
+};
+
 // Mock response shape matching GET /api/governance/delegation-graph (#699).
 const MOCK_DELEGATION_GRAPH = {
   nodes: [
@@ -161,6 +171,64 @@ describe('GovernanceDashboard', () => {
       expect(screen.getByText(/last updated/i)).toBeInTheDocument()
     );
     expect(screen.getByText(/refreshes every 60s/i)).toBeInTheDocument();
+  });
+
+  it('renders a time-range selector with the default range selected', async () => {
+    render(<GovernanceDashboard />);
+    const selector = await screen.findByRole('combobox', { name: /time range/i });
+    expect(selector).toBeInTheDocument();
+    expect((selector as HTMLSelectElement).value).toBe('30d');
+  });
+
+  it('refetches analytics with the range query parameter when the range changes', async () => {
+    const fetchMock = vi.fn().mockImplementation(async (url: string) => ({
+      ok: true,
+      json: async () => (url.includes('range=90d') ? MOCK_ANALYTICS_90D : MOCK_ANALYTICS),
+    }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    render(<GovernanceDashboard />);
+    await waitFor(() =>
+      expect(fetchMock).toHaveBeenCalledWith('/api/governance/analytics?range=30d')
+    );
+
+    const selector = await screen.findByRole('combobox', { name: /time range/i });
+    fireEvent.change(selector, { target: { value: '90d' } });
+
+    await waitFor(() =>
+      expect(fetchMock).toHaveBeenCalledWith('/api/governance/analytics?range=90d')
+    );
+  });
+
+  it('updates the displayed metrics after the time range changes', async () => {
+    const fetchMock = vi.fn().mockImplementation(async (url: string) => ({
+      ok: true,
+      json: async () => (url.includes('range=90d') ? MOCK_ANALYTICS_90D : MOCK_ANALYTICS),
+    }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    render(<GovernanceDashboard />);
+    await waitFor(() => expect(screen.getByText('80%')).toBeInTheDocument());
+
+    const selector = await screen.findByRole('combobox', { name: /time range/i });
+    fireEvent.change(selector, { target: { value: '90d' } });
+
+    // MOCK_ANALYTICS_90D.avg_quorum_fill_rate = 0.9 → 90%
+    await waitFor(() => expect(screen.getByText('90%')).toBeInTheDocument());
+    // MOCK_ANALYTICS_90D.pass_rate = 0.75 → 75%
+    expect(screen.getByText('75%')).toBeInTheDocument();
+    expect(screen.getByText('GDEF...5678')).toBeInTheDocument();
+  });
+
+  it('renders participation-over-time, average quorum, pass rate, and top voters together', async () => {
+    render(<GovernanceDashboard />);
+    await waitFor(() =>
+      expect(screen.getByText(/participation rate over time/i)).toBeInTheDocument()
+    );
+    expect(screen.getByText(/avg quorum achievement/i)).toBeInTheDocument();
+    expect(screen.getByText(/30-day pass rate/i)).toBeInTheDocument();
+    expect(screen.getByText(/top 10 voters/i)).toBeInTheDocument();
+    expect(screen.getByText('GABC...1234')).toBeInTheDocument();
   });
 
   describe('delegation graph (#699)', () => {
