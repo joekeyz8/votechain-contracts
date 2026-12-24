@@ -3,6 +3,8 @@ services:
   rpc-proxy:
     image: nginx:alpine
     environment:
+      # Non-secret config only. STELLAR_RPC_URL is injected at runtime from the
+      # secrets manager (see docs/secrets-rotation.md); never commit real values.
       UPSTREAM_URL: ${STELLAR_RPC_URL}
     ports:
       - "8080:8080"
@@ -13,6 +15,8 @@ services:
   backend:
     build: ./backend
     environment:
+      # Non-secret config only. Secret values are injected at runtime from the
+      # secrets manager and must not be written to disk in plaintext.
       STELLAR_RPC_URL: http://rpc-proxy:8080
     mem_limit: 1g
     cpus: 1.0

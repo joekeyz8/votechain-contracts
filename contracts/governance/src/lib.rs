@@ -83,6 +83,16 @@ use storage::{
 // ---------------------------------------------------------------------------
 const MAX_TITLE_LEN: u32 = 128;
 const MAX_DESC_LEN: u32 = 1024;
+/// Marker prefix identifying an on-chain description that is a pointer to a
+/// full description pinned to IPFS (issue #331 / #680). The on-chain string is
+/// `ipfs://<CID>` (or `ipfs://<CID>#<excerpt>`), which must fit within
+/// [`MAX_DESC_LEN`]. The frontend resolves the CID and renders the full text.
+const IPFS_DESC_PREFIX: &str = "ipfs://";
+/// Maximum byte length of a CID (base32 CIDv1 is 59 chars; CIDv0 is 46).
+const MAX_CID_LEN: u32 = 64;
+/// Maximum byte length of the optional plain-text excerpt appended after the
+/// CID as `ipfs://<CID>#<excerpt>`.
+const MAX_IPFS_EXCERPT_LEN: u32 = 256;
 // Maximum number of voters allowed in a single get_votes batch call.
 const MAX_BATCH_VOTERS: u32 = 50;
 // Maximum byte length of an optional off-chain comment hash (e.g. IPFS CID)
@@ -185,6 +195,51 @@ fn require_non_zero_address(env: &Env, addr: &Address) -> Result<(), ContractErr
         return Err(ContractError::InvalidAddress);
     }
     Ok(())
+}
+
+/// Returns `true` when `description` is an IPFS pointer of the form
+/// `ipfs://<CID>` or `ipfs://<CID>#<excerpt>`.
+///
+/// The pointer is validated structurally (prefix, non-empty CID within
+/// [`MAX_CID_LEN`], optional excerpt within [`MAX_IPFS_EXCERPT_LEN`]) and the
+/// whole encoded string must fit within [`MAX_DESC_LEN`]. The contract does not
+/// verify that content exists at the CID — availability is delegated to IPFS's
+/// content-addressing guarantees.
+fn is_ipfs_description(description: &String) -> bool {
+    let len = description.len();
+    if len == 0 || len > MAX_DESC_LEN {
+        return false;
+    }
+    let prefix_len = IPFS_DESC_PREFIX.len() as u32;
+    if len <= prefix_len {
+        return false;
+    }
+    let mut buf = [0u8; MAX_VALIDATE_BUF];
+    let len_usize = len as usize;
+    description.copy_into_slice(&mut buf[..len_usize]);
+    let bytes = &buf[..len_usize];
+    if &bytes[..prefix_len as usize] != IPFS_DESC_PREFIX.as_bytes() {
+        return false;
+    }
+    let rest = &bytes[prefix_len as usize..];
+    // Split optional excerpt at the first '#'.
+    let (cid, excerpt) = match rest.iter().position(|&b| b == b'#') {
+        Some(idx) => (&rest[..idx], Some(&rest[idx + 1..])),
+        None => (rest, None),
+    };
+    if cid.is_empty() || cid.len() as u32 > MAX_CID_LEN {
+        return false;
+    }
+    // CID characters: ASCII alphanumerics only (base32/base58 encodings).
+    if !cid.iter().all(|b| b.is_ascii_alphanumeric()) {
+        return false;
+    }
+    if let Some(ex) = excerpt {
+        if ex.is_empty() || ex.len() as u32 > MAX_IPFS_EXCERPT_LEN {
+            return false;
+        }
+    }
+    true
 }
 
 /// Minimal client for querying the governance token's total supply.
@@ -374,12 +429,22 @@ impl GovernanceContract {
             return Err(ContractError::InvalidTitle);
         }
         validate_string(&title, ContractError::InvalidTitle)?;
-        // Description: non-empty, max 1024 chars, printable bytes only (SEC-003)
+        // Description: non-empty, max 1024 chars, printable bytes only (SEC-003).
+        // Large descriptions are pinned to IPFS off-chain and the on-chain
+        // description carries the CID pointer (`ipfs://<CID>[#<excerpt>]`),
+        // which is validated here against the same 1024-byte limit and stored
+        // as-is so the CID is preserved on-chain (issue #680).
         let desc_len = description.len();
         if desc_len == 0 || desc_len > MAX_DESC_LEN {
             return Err(ContractError::InvalidDescription);
         }
         validate_string(&description, ContractError::InvalidDescription)?;
+        if desc_len > IPFS_DESC_PREFIX.len() as u32
+            && description.copy_into_slice_len_check(IPFS_DESC_PREFIX)
+            && !is_ipfs_description(&description)
+        {
+            return Err(ContractError::InvalidDescription);
+        }
         // Quorum: > 0
         if quorum <= 0 {
             return Err(ContractError::InvalidQuorum);

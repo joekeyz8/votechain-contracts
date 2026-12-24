@@ -122,35 +122,81 @@ export interface Proposal {
 }
 
 /**
- * A single aggregated rationale entry in a proposal's voter's guide (#702).
- * Rationale comments are grouped by `commentHash` and weighted by the voting
- * power of the voters who attached them.
+ * Quorum health classification for an active proposal (#701).
+ * Derived from current votes, quorum and time remaining.
  */
-export interface VoterGuideEntry {
-  /** Off-chain comment reference (IPFS CID) shared by the grouped votes. */
-  commentHash: string;
-  /** Sum of voting power of all votes that attached this rationale. */
-  totalWeight: number;
-  /** Fraction of the proposal's total vote weight this rationale represents (0..1). */
-  share: number;
-  /** Number of votes that attached this rationale. */
-  voterCount: number;
-  /** Breakdown of the aggregated weight by vote type. */
-  weightByType: Record<VoteRecord['type'], number>;
-}
+export type QuorumHealthStatus = 'on-track' | 'at-risk' | 'behind';
 
 /**
- * Aggregated voter's guide for a proposal, as returned by the backend
- * rationale aggregation endpoint (#702).
+ * Cloneable proposal parameters (#700). Contains only the fields that are
+ * meaningful to prefill a new draft from an existing proposal; state fields
+ * (votes, timestamps, state, id, proposer) are intentionally excluded.
  */
-export interface VoterGuide {
-  proposalId: string;
-  /** Total voting power across all votes considered for the guide. */
-  totalWeight: number;
-  /** Rationale entries ordered by descending `totalWeight`. */
-  entries: VoterGuideEntry[];
-  /** Number of votes that did not attach a rationale. */
-  votesWithoutRationale: number;
-  /** ISO timestamp of when the guide was last aggregated. */
+export interface ProposalDraft {
+  title: string;
+  description: string;
+  /** Minimum total vote weight required for the proposal to be finalisable. */
+  quorum: number;
+  /** Voting duration in seconds. */
+  duration: number;
+}
+
+/** A single update entry on a public status incident (#705). */
+export interface StatusIncidentUpdate {
+  /** ISO timestamp of when this update was posted. */
+  createdAt: string;
+  /** Human-readable update message. */
+  message: string;
+  /** Optional lifecycle state at the time of the update. */
+  status?: 'investigating' | 'identified' | 'monitoring' | 'resolved';
+}
+
+/** A recent incident listed on the public status page (#705). */
+export interface StatusIncident {
+  id: string;
+  title: string;
+  /** Current lifecycle state of the incident. */
+  status: 'investigating' | 'identified' | 'monitoring' | 'resolved';
+  /** ISO timestamp of when the incident started. */
+  startedAt: string;
+  /** ISO timestamp of when the incident was resolved, if applicable. */
+  resolvedAt?: string | null;
+  /** Chronological updates for the incident. */
+  updates: StatusIncidentUpdate[];
+}
+
+/** Indexer lag metrics surfaced on the public status page (#705). */
+export interface IndexerLagStatus {
+  /** Lag in ledger sequence numbers between chain head and indexer. */
+  lagLedgers: number;
+  /** Lag in seconds between chain head and indexer. */
+  lagSeconds: number;
+  /** ISO timestamp of the last successfully indexed ledger. */
+  lastIndexedAt: string | null;
+  /** Whether the indexer is currently considered healthy. */
+  healthy: boolean;
+}
+
+/** API health metrics surfaced on the public status page (#705). */
+export interface ApiHealthStatus {
+  /** Whether the API is currently reachable and healthy. */
+  healthy: boolean;
+  /** Rolling uptime percentage (0-100) over the reporting window. */
+  uptimePercent: number;
+  /** ISO timestamp of the most recent health check. */
+  checkedAt: string;
+  /** Optional latency of the last health check in milliseconds. */
+  latencyMs?: number | null;
+}
+
+/** Public, unauthenticated system status payload (#705). */
+export interface PublicStatus {
+  /** Overall system status derived from the components below. */
+  status: 'operational' | 'degraded' | 'outage';
+  /** ISO timestamp of when this status payload was generated. */
   updatedAt: string;
+  indexer: IndexerLagStatus;
+  api: ApiHealthStatus;
+  /** Recent incidents, most recent first. */
+  incidents: StatusIncident[];
 }

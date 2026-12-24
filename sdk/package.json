@@ -23,6 +23,7 @@
     "test:watch": "vitest",
     "test:coverage": "vitest run --coverage",
     "test:contract": "vitest run --config vitest.contract.config.ts",
+    "prepublishOnly": "npm run build",
     "example:quickstart": "npm run build && tsx examples/quickstart.ts"
   },
   "dependencies": {
@@ -44,7 +45,8 @@
     "tsx": "^4.19.2"
   },
   "publishConfig": {
-    "access": "public"
+    "access": "public",
+    "provenance": true
   },
   "repository": {
     "type": "git",

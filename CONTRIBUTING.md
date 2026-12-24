@@ -12,7 +12,9 @@ Thank you for contributing! VoteChain is an open-source governance protocol buil
 - [Branch Protection Rules](#branch-protection-rules)
 - [Branching Strategy](#branching-strategy)
 - [Commit Messages](#commit-messages)
+- [Release Versioning and Tag Policy](#release-versioning-and-tag-policy)
 - [Development Workflow](#development-workflow)
+  - [Observability and logging](#observability-and-logging)
   - [Running Tests by Area](#running-tests-by-area)
 - [Architecture Decision Records](#architecture-decision-records)
 - [Pull Request Process](#pull-request-process)
@@ -62,7 +64,7 @@ A full written transcript is included in the doc for accessibility.
 
 ### Setting up pre-commit hooks
 
-VoteChain uses [pre-commit](https://pre-commit.com/) to run secret scanning before every commit. This prevents accidental exposure of private keys, mnemonics, or API tokens.
+VoteChain uses [pre-commit](https://pre-commit.com/) to run formatting and secret-scanning checks before every commit. This prevents accidental exposure of private keys, mnemonics, or API tokens and keeps formatting consistent across contributors.
 
 Install the hooks once after cloning:
 
@@ -74,15 +76,15 @@ pip install pre-commit
 pre-commit install
 ```
 
-After installation, every `git commit` automatically runs `detect-secrets` and the private-key check against your staged changes. A failed check aborts the commit and prints which file triggered the alert.
+After installation, every `git commit` automatically runs the hooks defined in `.pre-commit-config.yaml` (including `detect-secrets` and the private-key check) against your staged changes. A failed check aborts the commit and prints which file triggered the alert.
 
 You can also run the hooks manually at any time:
 
 ```bash
-# Scan all tracked files
+# Run all hooks against every tracked file
 pre-commit run --all-files
 
-# Scan only staged changes
+# Run hooks against only staged changes
 pre-commit run
 ```
 
@@ -97,7 +99,7 @@ git add .secrets.baseline
 git commit -m "chore: update secrets baseline"
 ```
 
-> Secrets in CI are also scanned by the `secret-scan` job in `.github/workflows/ci.yml` using [gitleaks](https://github.com/gitleaks/gitleaks-action). Both the local hook and the CI job must pass for a PR to be mergeable.
+> **CI enforcement:** The `pre-commit` job in `.github/workflows/ci.yml` runs `pre-commit run --all-files` on every pull request, so the same hooks are enforced even if you skip the local hook. A failing hook fails the job and blocks merge. Secrets are additionally scanned by the `secret-scan` job using [gitleaks](https://github.com/gitleaks/gitleaks-action). Both the local hook and the CI jobs must pass for a PR to be mergeable.
 
 ---
 
@@ -185,6 +187,7 @@ The following CI jobs must pass before a PR can be merged:
 - `fmt-check` — formatting check (`make fmt-check`)
 - `lint` — Clippy warnings-as-errors (`make lint`)
 - `audit` — dependency vulnerability scan (`cargo audit`)
+- `pre-commit` — runs all pre-commit hooks on all files (`pre-commit run --all-files`)
 
 ### Configuring branch protection (maintainers only)
 
@@ -199,7 +202,7 @@ To apply or update these rules on GitHub:
      - ✅ **Dismiss stale pull request approvals when new commits are pushed**
    - ✅ **Require status checks to pass before merging**
      - ✅ **Require branches to be up to date before merging**
-     - Add the status checks: `test`, `security-regression`, `fmt-check`, `lint`, `audit`
+     - Add the status checks: `test`, `security-regression`, `fmt-check`, `lint`, `audit`, `pre-commit`
    - ✅ **Do not allow bypassing the above settings**
    - ❌ Leave **Allow force pushes** unchecked
    - ❌ Leave **Allow deletions** unchecked
@@ -326,6 +329,78 @@ release — just write conventional commits and push a version tag.  The
 only manual entry required is updating the `[Unreleased]` section for
 user-visible changes while a feature is in development (as noted in the
 PR checklist).
+
+---
+
+## Release Versioning and Tag Policy
+
+VoteChain follows [Semantic Versioning 2.0.0](https://semver.org/) for all
+release tags. Release tags are created from `main` after the release PR has
+been merged and must be pushed in the form `vMAJOR.MINOR.PATCH` (for example
+`v1.4.0`).
+
+### Tag format
+
+Every release tag must match the following regular expression:
+
+```text
+^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$
+```
+
+This means:
+
+- The tag is prefixed with a lower-case `v`.
+- `MAJOR`, `MINOR`, and `PATCH` are non-negative integers with no leading
+  zeros (except `0` itself).
+- Pre-release suffixes (`-rc.1`) and build metadata (`+build.5`) are not
+  accepted by the release workflows.
+
+The `tag.yml` and `release.yml` workflows validate every pushed tag against
+this pattern. **Malformed tags are rejected** — the workflow fails with a
+clear error naming the offending tag and the expected format, and no release
+artifacts or CHANGELOG PR are produced. If you push a malformed tag by
+mistake, delete it (`git push origin :refs/tags/<tag>`) and push a corrected
+one.
+
+### Bump policy
+
+The version increment is derived from the CHANGELOG categories produced by
+the conventional commits since the previous tag:
+
+| CHANGELOG category | Commit types | Version bump |
+| ------------------ | ------------ | ------------ |
+| **⚠️ Breaking Changes** | any commit with `!` or a `BREAKING CHANGE:` footer | **MAJOR** (`x.0.0`) |
+| **Added** | `feat` | **MINOR** (`x.y.0`) |
+| **Changed** | `refactor`, `perf`, `chore`, `docs` | **PATCH** (`x.y.z`) |
+| **Removed** | `feat!` / `refactor!` removals (also breaking) | **MAJOR** (`x.0.0`) |
+| **Fixed** | `fix` | **PATCH** (`x.y.z`) |
+| **Security** | `security` | **PATCH** (`x.y.z`) |
+
+Rules of thumb:
+
+- If any commit since the last tag is a breaking change, the next release is
+  a **MAJOR** bump regardless of the other categories.
+- Otherwise, if there is at least one `feat` commit, the next release is a
+  **MINOR** bump.
+- Otherwise (only `fix`, `security`, `refactor`, `perf`, `chore`, or `docs`
+  commits), the next release is a **PATCH** bump.
+- While the project is at `0.y.z`, breaking changes bump the **MINOR**
+  component and everything else bumps **PATCH**, per SemVer §4.
+
+### Creating a release
+
+1. Confirm the `[Unreleased]` section of `CHANGELOG.md` reflects the intended
+   categories and that the bump matches the table above.
+2. Create and push an annotated tag from `main`:
+
+   ```bash
+   git checkout main && git pull
+   git tag -a v1.4.0 -m "Release v1.4.0"
+   git push origin v1.4.0
+   ```
+
+3. Watch the `tag.yml` / `release.yml` / `changelog.yml` runs. A tag that does
+   not match the semver regex fails immediately with a clear error.
 
 ---
 
@@ -464,6 +539,17 @@ Every contribution to the contract crates must follow these invariants or the CI
 - `cargo fmt --check` and `cargo clippy -- -D warnings` must pass cleanly.
 - `cargo audit` must report zero advisories.
 
+### Observability and logging
+
+When adding or changing logging, metrics, or tracing, follow the consolidated
+guide in [`docs/observability.md`](docs/observability.md). It covers:
+
+- **Log formats** — structured log fields and levels used across services.
+- **Metric names** — the canonical metric names and labels to emit.
+- **Traces** — span naming and propagation conventions.
+- **Request-id correlation** — a worked example of correlating a single
+  request id across services.
+
 ---
 
 ## Architecture Decision Records
@@ -521,6 +607,7 @@ A CI check warns when a PR adds a new function larger than 50 lines to `contract
 ### PR checklist
 
 - [ ] `make fmt` run locally
+- [ ] `pre-commit run --all-files` passes (hooks installed via `pre-commit install`)
 - [ ] `make test` passes
 - [ ] `make lint` passes
 - [ ] `cargo test security_regression_tests` passes

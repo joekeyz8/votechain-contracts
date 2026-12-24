@@ -12,11 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useParams } from "react-router-dom";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { Link, useParams } from "react-router-dom";
 import { useTranslation } from "react-i18next";
 import QuorumProgressBar from "../components/QuorumProgressBar";
 import { useProposals } from "../context/ProposalContext";
+import { useWallet } from "../context/WalletContext";
+import { getDelegation } from "../utils/contract";
 import { decodeFullDescriptionCid, fetchFromIpfs } from "../utils/ipfs";
 import { sanitizeText } from "../utils/sanitize";
 
@@ -507,6 +509,77 @@ function ParameterChangeDiff({ change }: { change: ParameterChange }) {
 }
 
 /**
+ * Surfaces the connected wallet's delegation state for this proposal (#678).
+ * When the wallet has delegated its voting power, direct voting is disabled
+ * and the voter is pointed at the delegation controls in VotingPanel.
+ */
+function DelegationNotice({ proposalId }: { proposalId: string | undefined }) {
+  const { t } = useTranslation();
+  const { address } = useWallet();
+  const [delegatee, setDelegatee] = useState<string | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!address || !proposalId) {
+      setDelegatee(null);
+      setError(null);
+      return;
+    }
+    let cancelled = false;
+    setLoading(true);
+    setError(null);
+    getDelegation(address, proposalId)
+      .then((result) => {
+        if (!cancelled) setDelegatee(result ?? null);
+      })
+      .catch((err: unknown) => {
+        if (!cancelled) {
+          setError(err instanceof Error ? err.message : "Failed to load delegation status.");
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [address, proposalId]);
+
+  if (!address) return null;
+  if (loading) {
+    return (
+      <p role="status" className="delegation-status">
+        {t("delegation.checkingStatus", "Checking delegation status…")}
+      </p>
+    );
+  }
+  if (error) {
+    return (
+      <p role="alert" className="error-state">
+        {sanitizeText(error)}
+      </p>
+    );
+  }
+  if (!delegatee) return null;
+
+  return (
+    <div role="status" className="delegation-notice" aria-live="polite">
+      <p>
+        {t("delegation.delegatedNotice", {
+          defaultValue:
+            "Your voting power is delegated to {{delegatee}}. Direct voting is unavailable while delegated.",
+          delegatee: sanitizeText(delegatee),
+        })}
+      </p>
+      <a href="#voting-panel-delegation">
+        {t("delegation.manage", "Manage delegation")}
+      </a>
+    </div>
+  );
+}
+
+/**
  * Renders a proposal's description, resolving the full text from IPFS when
  * the on-chain description carries a `fullDescriptionCid` marker (#331).
  * Falls back to the on-chain excerpt if the gateway is unreachable.
@@ -544,18 +617,28 @@ function ProposalDescription({ description }: { description: string | undefined 
   if (!description) return null;
   if (!decoded) return <p className="proposal-description">{sanitizeText(description)}</p>;
 
+  const excerpt = sanitizeText(decoded.excerpt.trim());
+
   return (
     <div className="proposal-description" aria-live="polite">
-      <p>{sanitizeText(decoded.excerpt.trim())}</p>
-      {loading && <p role="status">Loading full description from IPFS…</p>}
+      {loading && (
+        <>
+          <p>{excerpt}</p>
+          <p role="status">Loading full description from IPFS…</p>
+        </>
+      )}
       {!loading && fullText && (
         <p className="proposal-description-full">{sanitizeText(fullText)}</p>
       )}
       {!loading && error && (
-        <p role="alert" className="error-state">
-          {sanitizeText(error)} (CID: {sanitizeText(decoded.cid)})
-        </p>
+        <>
+          <p>{excerpt}</p>
+          <p role="alert" className="error-state">
+            {sanitizeText(error)} (CID: {sanitizeText(decoded.cid)})
+          </p>
+        </>
       )}
+      {!loading && !fullText && !error && <p>{excerpt}</p>}
     </div>
   );
 }
@@ -575,10 +658,23 @@ export default function ProposalDetail() {
   return (
     <>
       <div>{t("proposal.title")}</div>
+      <DelegationNotice proposalId={id} />
       <ProposalDescription description={proposal?.description} />
       {parameterChange && <ParameterChangeDiff change={parameterChange} />}
       {proposal && (
-        <QuorumProgressBar totalVotes={proposal.totalWeight} quorum={proposal.quorum} />
+        <QuorumProgressBar
+          totalVotes={proposal.totalWeight}
+          quorum={proposal.quorum}
+          endTime={proposal.endTime}
+        />
+      )}
+      {proposal && (
+        <Link
+          to={`/proposals/new?cloneFrom=${encodeURIComponent(String(proposal.id))}`}
+          className="clone-proposal-action"
+        >
+          Clone proposal
+        </Link>
       )}
       <VotersGuide proposalId={id} />
       <a href={`/api/proposals/${id}/votes.csv`} download>
