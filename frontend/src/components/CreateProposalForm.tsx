@@ -48,6 +48,69 @@ export interface CreateProposalFormProps {
   onSuccess?: (proposalId: string) => void;
   /** Called when the user clicks "Cancel". */
   onCancel?: () => void;
+  /**
+   * Optional draft used to prefill the form (e.g. when cloning an existing
+   * proposal).  The prefilled values remain fully editable and are never
+   * submitted automatically.
+   */
+  initialDraft?: Partial<CreateProposalPayload>;
+}
+
+// ── Clone helper ──────────────────────────────────────────────────────────────
+
+/**
+ * Minimal shape of an existing proposal as returned by the API.  Only the
+ * parameter fields are used when cloning; state fields (votes, timestamps,
+ * state, proposer, etc.) are intentionally ignored.
+ */
+export interface CloneableProposal {
+  title?: string | null;
+  description?: string | null;
+  quorum?: number | string | null;
+  duration?: number | string | null;
+  // State fields — present on the source object but never copied:
+  votes?: unknown;
+  votesFor?: unknown;
+  votesAgainst?: unknown;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+  startTime?: unknown;
+  endTime?: unknown;
+  state?: unknown;
+  status?: unknown;
+  proposer?: unknown;
+  proposerAddress?: unknown;
+  id?: unknown;
+}
+
+/**
+ * Maps an existing proposal to an editable draft containing only the
+ * parameter fields (title, description, quorum, duration).  State fields such
+ * as votes, timestamps, state and proposer are explicitly excluded.
+ */
+export function proposalToDraft(proposal: CloneableProposal): Partial<CreateProposalPayload> {
+  const draft: Partial<CreateProposalPayload> = {};
+
+  if (typeof proposal.title === 'string') {
+    draft.title = proposal.title;
+  }
+  if (typeof proposal.description === 'string') {
+    draft.description = proposal.description;
+  }
+  if (proposal.quorum !== undefined && proposal.quorum !== null && proposal.quorum !== '') {
+    const quorumNum = Number(proposal.quorum);
+    if (!Number.isNaN(quorumNum)) {
+      draft.quorum = quorumNum;
+    }
+  }
+  if (proposal.duration !== undefined && proposal.duration !== null && proposal.duration !== '') {
+    const durationNum = Number(proposal.duration);
+    if (!Number.isNaN(durationNum)) {
+      draft.duration = durationNum;
+    }
+  }
+
+  return draft;
 }
 
 // ── Validation helpers ────────────────────────────────────────────────────────
@@ -149,14 +212,22 @@ const DURATION_PRESETS: { label: string; seconds: number }[] = [
 
 // ── Component ─────────────────────────────────────────────────────────────────
 
-export function CreateProposalForm({ onSuccess, onCancel }: CreateProposalFormProps) {
+export function CreateProposalForm({
+  onSuccess,
+  onCancel,
+  initialDraft,
+}: CreateProposalFormProps) {
   const { t } = useTranslation();
 
-  // Form field state
-  const [title, setTitle] = useState('');
-  const [description, setDescription] = useState('');
-  const [quorum, setQuorum] = useState('');
-  const [duration, setDuration] = useState('');
+  // Form field state — seeded from the optional draft (clone) when provided.
+  const [title, setTitle] = useState(initialDraft?.title ?? '');
+  const [description, setDescription] = useState(initialDraft?.description ?? '');
+  const [quorum, setQuorum] = useState(
+    initialDraft?.quorum !== undefined ? String(initialDraft.quorum) : '',
+  );
+  const [duration, setDuration] = useState(
+    initialDraft?.duration !== undefined ? String(initialDraft.duration) : '',
+  );
 
   // UI state
   const [errors, setErrors] = useState<FormErrors>({});

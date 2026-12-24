@@ -14,10 +14,19 @@
 
 import React, { useCallback, useMemo } from "react";
 import { useTranslation } from "react-i18next";
-import { useSearchParams } from "react-router-dom";
+import { useNavigate, useSearchParams } from "react-router-dom";
 import TagFilter from "../components/TagFilter";
 
 const TAGS_QUERY_PARAM = "tags";
+
+export interface ProposalListItem {
+  id: string;
+  title?: string;
+}
+
+export interface ProposalListProps {
+  proposals?: ProposalListItem[];
+}
 
 function parseTags(raw: string | null): string[] {
   if (!raw) {
@@ -29,9 +38,17 @@ function parseTags(raw: string | null): string[] {
     .filter((tag) => tag.length > 0);
 }
 
-export default function ProposalList() {
+export default function ProposalList({ proposals = [] }: ProposalListProps) {
   const { t } = useTranslation();
+  const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
+
+  const handleClone = useCallback(
+    (proposalId: string) => {
+      navigate(`/proposals/create?cloneFrom=${encodeURIComponent(proposalId)}`);
+    },
+    [navigate]
+  );
 
   const selectedTags = useMemo(
     () => parseTags(searchParams.get(TAGS_QUERY_PARAM)),
@@ -76,6 +93,22 @@ export default function ProposalList() {
         onChange={handleTagsChange}
         onClearAll={handleClearAll}
       />
+      {proposals.length > 0 && (
+        <ul>
+          {proposals.map((proposal) => (
+            <li key={proposal.id}>
+              <span>{proposal.title ?? proposal.id}</span>
+              <button
+                type="button"
+                onClick={() => handleClone(proposal.id)}
+                aria-label={t("proposal.cloneAction")}
+              >
+                {t("proposal.cloneAction")}
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
     </div>
   );
 }

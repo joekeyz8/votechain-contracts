@@ -30,6 +30,10 @@ import {
   isOptedIn,
   listSubscriptions,
   notifySubscribers,
+  subscribeToDigest,
+  unsubscribeFromDigest,
+  buildDigest,
+  sendDigests,
 } from "./index";
 
 // ---------------------------------------------------------------------------
@@ -574,5 +578,99 @@ describe("notifySubscribers", () => {
   test("subscription store is cleared between tests", () => {
     expect(listSubscriptions("alice")).toHaveLength(0);
     expect(isOptedIn("alice")).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Email digest (#704 AC: subscribe, weekly summary, immediate unsubscribe)
+// ---------------------------------------------------------------------------
+
+describe("email digest", () => {
+  const subscriber = "alice@example.com";
+
+  function mockDigestFetch(proposals: ReturnType<typeof mockProposal>[]) {
+    return jest.fn().mockImplementation((url: string) => {
+      if (typeof url === "string" && url.includes("discord.com")) {
+        return Promise.resolve({ ok: true, status: 200, text: () => Promise.resolve("") });
+      }
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        json: () => Promise.resolve(proposals),
+      });
+    });
+  }
+
+  function emailCalls(mockFetch: jest.Mock) {
+    return mockFetch.mock.calls.filter((c: unknown[]) => {
+      const url = c[0];
+      if (typeof url !== "string") return false;
+      return url.includes("mail") || url.includes("email") || url.includes("digest");
+    });
+  }
+
+  test("a user can subscribe to the weekly digest", () => {
+    expect(subscribeToDigest(subscriber)).toBe(true);
+    // Subscribing twice is idempotent and does not duplicate the user.
+    expect(subscribeToDigest(subscriber)).toBe(false);
+  });
+
+  test("buildDigest summarizes new proposals, votes, and finalisations", () => {
+    const proposals = [
+      mockProposal({ id: 1, title: "Fund Grants", state: "active" }),
+      mockProposal({ id: 2, title: "Raise Quorum", state: "passed" }),
+    ];
+    const votes = [
+      { proposalId: 1, voter: "0xabc", support: true, weight: 100 },
+    ];
+    const digest = buildDigest(proposals, votes);
+
+    expect(digest).toContain("Fund Grants");
+    expect(digest).toContain("#1");
+    expect(digest).toContain("Raise Quorum");
+    expect(digest).toContain("#2");
+    expect(digest).toContain("0xabc");
+    expect(digest.toLowerCase()).toContain("vote");
+    expect(digest.toLowerCase()).toContain("finalis");
+  });
+
+  test("sendDigests emails each subscribed user with an unsubscribe link", async () => {
+    subscribeToDigest(subscriber);
+    const proposals = [mockProposal({ id: 9, title: "New Treasury", state: "active" })];
+    const mockFetch = mockDigestFetch(proposals);
+    global.fetch = mockFetch as unknown as typeof fetch;
+
+    await sendDigests();
+
+    const calls = emailCalls(mockFetch);
+    expect(calls).toHaveLength(1);
+    const body = JSON.parse((calls[0][1] as { body: string }).body) as {
+      to: string;
+      subject: string;
+      html: string;
+    };
+    expect(body.to).toBe(subscriber);
+    expect(body.html).toContain("New Treasury");
+    expect(body.html).toContain("unsubscribe");
+  });
+
+  test("unsubscribe link is honored immediately and stops further digests", async () => {
+    subscribeToDigest(subscriber);
+    const proposals = [mockProposal({ id: 11, title: "Stop Me", state: "active" })];
+    const mockFetch = mockDigestFetch(proposals);
+    global.fetch = mockFetch as unknown as typeof fetch;
+
+    await sendDigests();
+    expect(emailCalls(mockFetch)).toHaveLength(1);
+
+    expect(unsubscribeFromDigest(subscriber)).toBe(true);
+
+    await sendDigests();
+    // No additional email is sent after unsubscribing.
+    expect(emailCalls(mockFetch)).toHaveLength(1);
+  });
+
+  test("unsubscribing an unknown user is a no-op", () => {
+    expect(unsubscribeFromDigest("nobody@example.com")).toBe(false);
   });
 });
