@@ -45,6 +45,16 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Validate semver tag
+        run: |
+          set -euo pipefail
+          SEMVER_REGEX='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-((0|[1-9][0-9]*|[0-9]*[a-zA-Z-][0-9a-zA-Z-]*)(\.(0|[1-9][0-9]*|[0-9]*[a-zA-Z-][0-9a-zA-Z-]*))*))?(\+([0-9a-zA-Z-]+(\.[0-9a-zA-Z-]+)*))?$'
+          if [[ ! "${GITHUB_REF_NAME}" =~ ${SEMVER_REGEX} ]]; then
+            echo "::error::Invalid release tag '${GITHUB_REF_NAME}'. Tags must follow semantic versioning (e.g. v1.2.3, v1.2.3-rc.1). See CONTRIBUTING.md for the bump policy." >&2
+            exit 1
+          fi
+          echo "Release tag '${GITHUB_REF_NAME}' is a valid semver tag."
+
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
       - uses: dtolnay/rust-toolchain@stable
