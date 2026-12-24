@@ -1641,6 +1641,18 @@ We welcome contributions from the community. Please see [CONTRIBUTING.md](CONTRI
 - **[FAQ](docs/faq.md)** — Frequently asked questions
 - **[Roadmap](docs/roadmap.md)** — Public product milestones, release goals, and quarterly review cadence
 
+### Milestones
+
+Each milestone below is tracked in [docs/roadmap.md](docs/roadmap.md), which links every roadmap item to its milestone and to the issues that implement it. Use the milestone badges at the top of this README to see live progress.
+
+| Milestone | Focus | Roadmap |
+|-----------|-------|---------|
+| [v1.0 MVP](https://github.com/veracindarella/votechain-contracts/milestone/1) | Core governance and token contracts | [v1.0 tracked issues](docs/roadmap.md#v10-mvp) |
+| [v1.1 Delegation](https://github.com/veracindarella/votechain-contracts/milestone/2) | Vote delegation | [v1.1 tracked issues](docs/roadmap.md#v11-delegation) |
+| [v1.2 SDK](https://github.com/veracindarella/votechain-contracts/milestone/3) | Client SDKs and tooling | [v1.2 tracked issues](docs/roadmap.md#v12-sdk) |
+| [v2.0 Multi-sig](https://github.com/veracindarella/votechain-contracts/milestone/4) | Multi-signature governance | [v2.0 tracked issues](docs/roadmap.md#v20-multi-sig) |
+=======
+
 ### Architecture Decision Records
 
 - **[ADR-001](docs/adr/ADR-001-stellar-soroban-platform.md)** — Use Stellar Soroban

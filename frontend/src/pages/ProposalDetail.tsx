@@ -423,18 +423,28 @@ function ProposalDescription({ description }: { description: string | undefined 
   if (!description) return null;
   if (!decoded) return <p className="proposal-description">{sanitizeText(description)}</p>;
 
+  const excerpt = sanitizeText(decoded.excerpt.trim());
+
   return (
     <div className="proposal-description" aria-live="polite">
-      <p>{sanitizeText(decoded.excerpt.trim())}</p>
-      {loading && <p role="status">Loading full description from IPFS…</p>}
+      {loading && (
+        <>
+          <p>{excerpt}</p>
+          <p role="status">Loading full description from IPFS…</p>
+        </>
+      )}
       {!loading && fullText && (
         <p className="proposal-description-full">{sanitizeText(fullText)}</p>
       )}
       {!loading && error && (
-        <p role="alert" className="error-state">
-          {sanitizeText(error)} (CID: {sanitizeText(decoded.cid)})
-        </p>
+        <>
+          <p>{excerpt}</p>
+          <p role="alert" className="error-state">
+            {sanitizeText(error)} (CID: {sanitizeText(decoded.cid)})
+          </p>
+        </>
       )}
+      {!loading && !fullText && !error && <p>{excerpt}</p>}
     </div>
   );
 }
